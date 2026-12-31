@@ -349,6 +349,52 @@ pub fn seg_at(slot: u16, gen: u32, i: usize) -> Option<SegRef> {
     e.segs.get(i).copied()
 }
 
+/// 每次持表锁最多搬 256 B。只把副本交给输出层，禁止持锁访问显示设备。
+pub(super) const SPAN_PIXELS: usize = 64;
+
+/// 把一行的非空片段读进内核暂存区。成功时返回 1..=dst.len()，段尾可短读。
+/// create 保证只有最后一段允许不足 SEG_PAGES，因此可直接从字节偏移定位段。
+pub(super) fn read_span(
+    slot: u16,
+    gen: u32,
+    x: u32,
+    y: u32,
+    dst: &mut [u32],
+) -> Option<usize> {
+    let hhdm = crate::limine::hhdm_offset();
+    if hhdm == 0 || dst.is_empty() || dst.len() > SPAN_PIXELS {
+        return None;
+    }
+    let mut g = TABLE.lock();
+    let e = g.get().items.get(slot as usize)?;
+    if !e.used || e.gen != gen || y >= e.height || x.checked_add(dst.len() as u32)? > e.width {
+        return None;
+    }
+    // create 已核对 stride * height，两个格式均为 4 字节像素。
+    let offset = y as usize * e.stride as usize + x as usize * 4;
+    let index = offset / (SEG_PAGES * mm::PAGE);
+    let within = offset % (SEG_PAGES * mm::PAGE);
+    if index >= e.segs_len as usize {
+        return None;
+    }
+    let seg = e.segs.get(index)?;
+    let available = (seg.n as usize * mm::PAGE).checked_sub(within)? / 4;
+    let count = available.min(dst.len());
+    if count == 0 {
+        return None;
+    }
+    let pa = seg.base_page.checked_mul(mm::PAGE as u64)?.checked_add(within as u64)?;
+    let start = hhdm.checked_add(pa)?;
+    start.checked_add((count * 4 - 1) as u64)?;
+    // TABLE 锁保证窗口只在物理段存活期间使用。用户态可同时改像素，
+    // 使用窗口逐字易失读取，不构造共享引用，也不承诺一行的原子性。
+    let window = crate::hw::MmioWindow::of_mapped(start, count * 4);
+    for (i, px) in dst.iter_mut().take(count).enumerate() {
+        *px = window.read32(i * 4).ok()?;
+    }
+    Some(count)
+}
+
 /// 销毁一个表面。**只有主人能调**（调用方在句柄层已校验 `RIGHT_WRITE`）。
 ///
 /// 先还页、再清表项：顺序反了会让"表项已空但页没还"的窗口被并发看到。

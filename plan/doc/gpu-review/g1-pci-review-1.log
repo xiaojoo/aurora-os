@@ -1,0 +1,18 @@
+Python 3.12.10 offline PCI image check 1
+source SHA256 ee4949c4f872454fbdfc2b001af256f9adb7436a9db5f98ed2d25594552f9b06
+injected exit 1
+cap=4 BAR4 start=8192 length=4096 end=12288 limit=16384
+cap=3 BAR4 start=4096 length=4096 end=8192 limit=16384
+cap=2 BAR4 start=12288 length=4096 end=16384 limit=16384
+cap=1 BAR1 start=0 length=4096 end=4096 limit=4096
+expected mapped BARs [4, 1] expected releases [11, 14]
+FAIL handles=(11, 14, 14) expected=(14, 14, 14)
+rollback SHA256 ee4949c4f872454fbdfc2b001af256f9adb7436a9db5f98ed2d25594552f9b06
+restored exit 0
+cap=4 BAR4 start=8192 length=4096 end=12288 limit=16384
+cap=3 BAR4 start=4096 length=4096 end=8192 limit=16384
+cap=2 BAR4 start=12288 length=4096 end=16384 limit=16384
+cap=1 BAR4 start=0 length=4096 end=4096 limit=16384
+expected mapped BARs [4] expected releases [14]
+PASS handles (14, 14, 14)
+PASS exact error and byte-for-byte restoration

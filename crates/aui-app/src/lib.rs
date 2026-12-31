@@ -142,12 +142,23 @@ pub trait InputSource {
 pub struct TickResult {
     /// 本 tick 取到的输入件数。
     pub inputs: usize,
-    /// 本 tick 是否真的合成了（调了 `present`）。
+    /// 本 tick 是否成功提交。带回执的后端拒绝提交时为 `false`。
     pub presented: bool,
     /// 本 tick 是否因输入优先而**推迟**了合成。
     pub deferred: bool,
     /// 残留的脏区（`presented` 后为 `false`）。
     pub dirty: bool,
+}
+
+/// ADR-467 的一帧预算。仅用于有单调时钟的 [`Loop::tick_at`]。
+pub const FRAME_BUDGET_MS: u64 = 16;
+
+#[derive(Clone, Copy, Debug)]
+enum Frame {
+    Clean,
+    Dirty,
+    DeferredSince(u64),
+    Retry,
 }
 
 /// 事件循环状态。
@@ -157,29 +168,31 @@ pub struct TickResult {
 /// | 约束 | 实现 |
 /// |---|---|
 /// | 单线程 + 不阻塞 | `tick()` 不做任何等待 |
-/// | **输入优先** | **先**取输入；有输入就不合成 |
+/// | **输入优先** | **先**取输入；`tick` 遇输入就推迟，`tick_at` 最多推迟一帧预算 |
 /// | **脏区驱动** | `dirty == false` ⇒ **不调 `present`** |
 /// | 不依赖立刻唤醒 | `tick()` 由调用方驱动 |
 #[derive(Clone, Copy, Debug)]
 pub struct Loop {
-    dirty: bool,
+    frame: Frame,
     presented_once: bool,
 }
 
 impl Loop {
     /// 新循环（初始为脏，因为第一帧必须画）。
     pub const fn new() -> Loop {
-        Loop { dirty: true, presented_once: false }
+        Loop { frame: Frame::Dirty, presented_once: false }
     }
 
-    /// 标记有脏区。
+    /// 标记有脏区。持续变化不能重置已开始的等待或取消重试。
     pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+        if !self.is_dirty() {
+            self.frame = Frame::Dirty;
+        }
     }
 
     /// 当前是否脏。
     pub const fn is_dirty(&self) -> bool {
-        self.dirty
+        !matches!(self.frame, Frame::Clean)
     }
 
     /// 是否至少合成过一次。
@@ -187,7 +200,7 @@ impl Loop {
         self.presented_once
     }
 
-    /// **一帧**。
+    /// 无时钟的兼容入口。持续输入的应用应使用 [`Self::tick_at`]。
     ///
     /// ## 顺序（这就是§3.2 的第 2 条）
     ///
@@ -200,29 +213,56 @@ impl Loop {
     where
         F: FnOnce(),
     {
-        let n = input.poll(buf);
-        let mut res = TickResult { inputs: n, ..Default::default() };
+        self.step(None, input, buf, || {
+            present();
+            true
+        })
+    }
 
-        // 1) **输入优先**：有输入就不合成
-        if n > 0 {
-            res.deferred = true;
-            res.dirty = self.dirty;
-            return res;
+    /// 用调用方的单调毫秒时钟驱动一帧。每次先取一批输入，首次因输入推迟时开始计时。
+    /// 空闲即可提交，持续输入则在满 [`FRAME_BUDGET_MS`] 后的首次调用尝试提交。
+    /// `present` 仅在完整提交成功时返回 `true`。拒绝后保留脏区，下次调用立即重试。
+    /// 调用方处理 `buf[..result.inputs]` 后如有画面变化，应再次调用 [`Self::mark_dirty`]。
+    pub fn tick_at<F>(
+        &mut self,
+        now_ms: u64,
+        input: &mut dyn InputSource,
+        buf: &mut [InputEvent],
+        present: F,
+    ) -> TickResult
+    where
+        F: FnOnce() -> bool,
+    {
+        self.step(Some(now_ms), input, buf, present)
+    }
+
+    fn step<F>(
+        &mut self,
+        now_ms: Option<u64>,
+        input: &mut dyn InputSource,
+        buf: &mut [InputEvent],
+        present: F,
+    ) -> TickResult
+    where
+        F: FnOnce() -> bool,
+    {
+        let inputs = input.poll(buf);
+        let deferred = inputs != 0 && match (now_ms, self.frame) {
+            (Some(now), Frame::Dirty) => {
+                self.frame = Frame::DeferredSince(now);
+                true
+            }
+            (Some(now), Frame::DeferredSince(start)) => now.saturating_sub(start) < FRAME_BUDGET_MS,
+            (Some(_), Frame::Retry) => false,
+            _ => true,
+        };
+        let mut presented = false;
+        if self.is_dirty() && !deferred {
+            presented = present();
+            self.presented_once |= presented;
+            self.frame = if presented { Frame::Clean } else { Frame::Retry };
         }
-
-        // 2) **脏区驱动**：不脏就不写
-        if !self.dirty {
-            res.dirty = false;
-            return res;
-        }
-
-        // 3) 合成一次，清脏区
-        present();
-        self.dirty = false;
-        self.presented_once = true;
-        res.presented = true;
-        res.dirty = false;
-        res
+        TickResult { inputs, presented, deferred, dirty: self.is_dirty() }
     }
 }
 
@@ -341,6 +381,61 @@ mod tests {
         assert_eq!(r.inputs, 0);
         assert!(r.presented, "E2b：输入读完后应合成");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn continuous_input_makes_progress_at_each_deadline() {
+        static EV: [InputEvent; 1000] = [InputEvent::PointerMotion { x: Px(1), y: Px(2) }; 1000];
+        let mut input = ScriptedInput { events: &EV, pos: 0 };
+        let mut buf = [InputEvent::CloseRequest];
+        let mut lp = Loop::new();
+        let mut calls = 0;
+        for now_ms in 0..1000 {
+            lp.mark_dirty();
+            let result = lp.tick_at(now_ms, &mut input, &mut buf, || {
+                calls += 1;
+                true
+            });
+            assert_eq!(result.inputs, 1);
+            assert_eq!(result.presented, now_ms % 17 == 16, "t={now_ms} ms");
+            assert_eq!(result.deferred, !result.presented);
+            assert_eq!(result.dirty, !result.presented);
+        }
+        assert_eq!(calls, 1000 / 17);
+    }
+
+    #[test]
+    fn rejected_frame_retries_without_another_input_delay() {
+        static EV: [InputEvent; 6] = [InputEvent::Axis { delta: -1 }; 6];
+        let mut input = ScriptedInput { events: &EV, pos: 0 };
+        let mut buf = [InputEvent::CloseRequest];
+        let mut lp = Loop::new();
+        for now in [100, 100, 115] {
+            let r = lp.tick_at(now, &mut input, &mut buf, || panic!("未到截止时间"));
+            assert!(r.dirty && r.deferred && !r.presented);
+        }
+        let failed = lp.tick_at(116, &mut input, &mut buf, || false);
+        assert!(failed.dirty && !failed.deferred && !failed.presented);
+        assert!(!lp.has_presented());
+        lp.mark_dirty();
+        let retry = lp.tick_at(117, &mut input, &mut buf, || true);
+        assert!(retry.presented && !retry.dirty && !retry.deferred);
+        assert!(lp.has_presented());
+        let clean = lp.tick_at(999, &mut input, &mut buf, || panic!("无脏区"));
+        assert_eq!(clean.inputs, 1);
+        assert!(!clean.presented && !clean.dirty);
+    }
+
+    #[test]
+    fn idle_tick_commits_early_and_resets_deadline() {
+        static EV: [InputEvent; 2] = [InputEvent::CloseRequest; 2];
+        let mut input = ScriptedInput { events: &EV, pos: 0 };
+        let mut buf = [InputEvent::CloseRequest];
+        let mut lp = Loop::new();
+        assert!(lp.tick_at(1, &mut input, &mut buf, || panic!()).deferred);
+        assert!(lp.tick_at(2, &mut NoInput, &mut buf, || true).presented);
+        lp.mark_dirty();
+        assert!(lp.tick_at(20, &mut input, &mut buf, || panic!()).deferred);
     }
 
     // ---- E3：脏区 + 无输入 ⇒ present 一次

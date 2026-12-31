@@ -443,13 +443,15 @@ mod tests {
         let root = &io.sectors[plan.cluster_lba(2) as usize];
         assert_eq!(&root[0..11], b"EFI        ");
         assert_eq!(root[11], 0x10);
-        let first = u16::from_le_bytes([root[20], root[21]]) as u32
-            | (u16::from_le_bytes([root[26], root[27]]) as u32) << 16;
-        assert_eq!(first, 3);
-        // 文件 0 起始扇区落在分区内。
-        assert!(plan.file_data_sector(0, 0).unwrap() < 4096);
-        assert!(plan.file_data_sector(0, 2).is_some());
-        assert!(plan.file_data_sector(0, 3).is_none());
+        let high = u16::from_le_bytes([root[20], root[21]]);
+        let low = u16::from_le_bytes([root[26], root[27]]);
+        assert_eq!((u32::from(high) << 16) | u32::from(low), 3);
+        // BOOTX64.EFI 长 1024 字节，恰占两个扇区。不能越界读到下一个文件。
+        let first = plan.file_data_sector(0, 0).unwrap();
+        assert!(first + 1 < 4096);
+        assert_eq!(plan.file_data_sector(0, 1), Some(first + 1));
+        assert_eq!(plan.file_data_sector(0, 2), None);
+        assert_eq!(plan.file_data_sector(1, 0), Some(first + 2));
     }
 
     #[test]

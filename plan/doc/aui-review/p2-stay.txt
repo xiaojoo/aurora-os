@@ -1,0 +1,10 @@
+baseline  189/189 PASS(33)  01d059a0bcde7740d0a86372caf808be9442cfa501af5ff8a7c9c0f6a8bbcb08  36 frames + pattern/D2/D4/G8 OK
+shots-1  189/189 PASS(33)  2082d3913b3471216892bdc1a4c37ad5674b3e474fe77f6e26586a256f2999a6  43 frames + pattern/D2/D4/G8 OK
+epoch  188/189 FAIL(35)  b35ff0b6e8807427474fef1859f55534e30f2da797252849d5f9321e9df2c60f  t_surface_map  after=stay-resume  存活客户未拒绝同代绑定  resources=10/10
+slots  188/189 FAIL(35)  1e0ec0a36c72ea43e14423ea7c2f59a102417409ecb9c0a590060fdfa303d990  t_surface_map  after=stay-resume  存活客户换代后槽未回收  resources=10/10
+confirm  188/189 FAIL(35)  ad886288bf338c8ad1977afbf2e7bb6c268244185e861c1dc6b79f9b63475da7  t_surface_map  after=stay-first  双窗 A 旧确认被接受  resources=10/10
+release  188/189 FAIL(35)  138eb7e6d5775b104b7c0beaf12efa4fb2e36d4cfc39dcef1571e912944d7d90  t_surface_map  after=stay-reuse  双窗 B 在途旧释放被接受  resources=10/10
+replay  188/189 FAIL(35)  885b670173279a2a58f9f94445b5da30027d9b03362c0cd5cf4d1c51867d9859  t_surface_map  after=stay-resume  存活客户接受过期换代  resources=10/10
+restored  189/189 PASS(33)  c9572835fb92e14bd4d936ff858e123a78e218acc8ab2815f98f164de632f0cf  43 frames + pattern/D2/D4/G8 OK
+framebuffer  189/189 PASS(33)  98852d6d9588537bff2ec735266eafbd682b20b7e14829cdd87a474ca85fdfe0  separate build, no service replay
+shots-2  189/189 PASS(33)  c9572835fb92e14bd4d936ff858e123a78e218acc8ab2815f98f164de632f0cf  43 frames + pattern/D2/D4/G8 OK

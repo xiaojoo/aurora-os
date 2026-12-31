@@ -178,23 +178,6 @@ fn check_d(e: &DmaEntry, slot: u16, gen: u32, owner: ModuleId) -> Result<(), Dri
     Ok(())
 }
 
-/// 把 DMA 请求长度换成页框分配的 order（**页数必须是 2 的幂**，ADR-904）。
-///
-/// `ilog2()` 是向下取整：早先只在注释里写「页数必须是 2 的幂」，实测
-/// `alloc_dma(1000 * PAGE)` 会悄悄只分 512 页，却仍按 1000 页登记窗口与长度。
-/// 这里把不变量提成纯函数，`alloc_dma` 在碰页框/VA/句柄表之前就拒绝坏形状。
-pub(crate) fn dma_order_for_len(len: usize) -> Result<u8, DriverError> {
-    if len == 0 || len % PAGE != 0 {
-        return Err(DriverError::Denied("长度必须是整页的非零倍数"));
-    }
-    let pages = len / PAGE;
-    if !pages.is_power_of_two() {
-        return Err(DriverError::Denied("页数必须是 2 的幂"));
-    }
-    let order = pages.trailing_zeros();
-    u8::try_from(order).map_err(|_| DriverError::Denied("跨度过大"))
-}
-
 impl DriverCtx {
     pub fn for_device(owner: ModuleId, dev: Dev) -> Self {
         Self { owner, dev }
@@ -316,21 +299,25 @@ impl DriverCtx {
         apic::in_isr()
     }
 
-    /// 申请一段**连续物理内存**并映射成 Uncacheable。`len` 必须是整页的非零倍数：
+    /// 申请一段**连续物理内存**并映射成 Uncacheable。页数必须是 2 的幂。
     /// 页框分配按 2 的幂走，而把"向上取整"藏在接口里会让调用方以为自己拿到了
     /// 请求的那个长度（对齐、边界、回收三处都会跟着错）。
-    ///
-    /// **ADR-904**：页数非 2 的幂（如 3 页、1000 页）在这里直接 `Denied`，
-    /// 不再经 `ilog2()` 截断后分配。
     pub fn alloc_dma(&self, len: usize) -> Result<DmaHandle, DriverError> {
         if apic::in_isr() {
             return Err(DriverError::WrongContext);
         }
-        // **页数必须是 2 的幂**（ADR-904 把注释变成硬检查）：`ilog2()` 向下取整，
-        // 传 5 页会静默变成 4 页，传 1000 页会悄悄只分 512 页，却仍按原长度记账。
+        if len == 0 || len % PAGE != 0 {
+            return Err(DriverError::Denied("长度必须是整页的非零倍数"));
+        }
+        // **页数必须是 2 的幂**：`ilog2()` 向下取整，传 5 页会静默变成 4 页。
         // 实测教训（ADR-169）：NVMe 驱动第一版传 5 页，第 5 页的偏移当场 #PF，
         // 而错误现场只说「写不存在的页」，看不出是这里截断的。
-        let order = dma_order_for_len(len)?;
+        let pages = len / PAGE;
+        if !pages.is_power_of_two() {
+            return Err(DriverError::Denied("DMA 页数必须是 2 的幂"));
+        }
+        let order = pages.ilog2();
+        let order = u8::try_from(order).map_err(|_| DriverError::Denied("跨度过大"))?;
         let frames = phys_alloc(order, self.owner).map_err(|_| DriverError::ResourceExhausted)?;
         let bus = frames.base().0;
         let n = frames.count();
@@ -454,6 +441,18 @@ impl DriverCtx {
         let (win, len) = Self::dma_win(h, self.owner)?;
         Self::at(win, len, off, 4)?;
         win.write32(off, v).map_err(DriverError::Access)
+    }
+
+    /// 同步显示上传。每个连续像素段只核对一次句柄，窗口再核对对齐及末端。
+    #[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+    pub(super) fn dma_write_pixels(
+        &self, h: DmaHandle, off: usize, src: &[core::sync::atomic::AtomicU32],
+    ) -> Result<(), DriverError> {
+        let (win, len) = Self::dma_win(h, self.owner)?;
+        let bytes = src.len().checked_mul(4).ok_or(DriverError::Denied("像素段长度溢出"))?;
+        Self::at(win, len, off, bytes)?;
+        win.write_each(off, src.len(), |i| src[i].load(core::sync::atomic::Ordering::Relaxed))
+            .map_err(DriverError::Access)
     }
 
     /// 填一段。设备缓冲区不交出切片，所以填内容只能走这里。
@@ -615,8 +614,8 @@ pub(crate) mod ahci_geom;
 /// ADR-364：QEMU fw_cfg 最小驱动（只做 ramfb 需要的那三件事）。
 pub(crate) mod fw_cfg;
 pub(crate) mod virtio;
-/// VirtIO-GPU 2D 驱动（ADR-905 起，默认关闭；`virtio-gpu` 特性）。
 #[cfg(feature = "virtio-gpu")]
+#[path = "virtio/gpu/mod.rs"]
 pub(crate) mod virtio_gpu;
 /// Intel 8254x (e1000)：VMware 默认虚拟网卡的轮询收发后端（ADR-xxxx live-iso 完整版）。
 pub(crate) mod e1000;
@@ -802,10 +801,9 @@ fn probe_ahci(_dev: &crate::bus::pci::Dev) -> ProbeOutcome {
 
 /// virtio 的 probe 适配器：`class=0x01, subclass=0x00`（块）与 `class=0x02, subclass=0x00`（网）。
 ///
-/// **同一个 `virtio::probe()` 服务两种设备**：它自己按 PCI capability 找 virtio 结构，
-/// 内部区分 blk/net。所以两个规则都指向它。
-fn probe_virtio(_dev: &crate::bus::pci::Dev) -> ProbeOutcome {
-    match crate::virtio::probe() {
+/// 只读匹配到的 BDF 的能力链。探测网卡时不能重置已经在用的块设备。
+fn probe_virtio(dev: &crate::bus::pci::Dev) -> ProbeOutcome {
+    match crate::virtio::common_bar(dev) {
         Ok(_) => ProbeOutcome::Claimed,
         Err(_) => ProbeOutcome::NotMine,
     }

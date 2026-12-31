@@ -12,6 +12,12 @@
 pub(crate) mod fbcon;
 #[cfg(feature = "framebuffer")]
 pub(crate) mod frame;
+#[cfg(feature = "framebuffer")]
+mod damage;
+#[cfg(feature = "gpu-async")]
+mod flip_history;
+#[cfg(feature = "framebuffer")]
+pub(crate) mod output;
 /// ADR-352：表面对象（可共享的大块像素内存）。
 #[cfg(feature = "framebuffer")]
 pub(crate) mod surface;
@@ -21,10 +27,10 @@ pub(crate) mod submit;
 /// ADR-364：`ramfb` 扫描输出（内核自己拥有帧缓冲）。
 #[cfg(feature = "framebuffer")]
 pub(crate) mod ramfb;
-/// ADR-908：统一显示输出（Framebuffer / VirtIO-GPU 2D）与光标/分辨率同步。
-#[cfg(feature = "framebuffer")]
-pub(crate) mod output;
 /// ADR-239：图形设备层（能力探测与格式推导）。
 ///
 /// **不依赖 `framebuffer` 特性**：它是纯字节层，判据在默认档也能跑。
 pub(crate) mod gpu;
+/// Common checked geometry for display and GPU backing buffers.
+#[cfg(all(feature = "virtio-gpu", any(feature = "framebuffer", not(feature = "gpu-virgl"))))]
+pub(crate) mod buffer;

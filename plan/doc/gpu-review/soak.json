@@ -1,0 +1,362 @@
+[
+  {
+    "board": "virtio-vga",
+    "elf": "5eb504abb8f72b2398f237688753725ad79c19507dc26589244c5216a38a87fd",
+    "smoke": false,
+    "moves": 10204,
+    "guest": {
+      "start": 200,
+      "end": 10200,
+      "completions": 10240,
+      "hover_changes": 9995,
+      "guest_seconds": 1301.076488,
+      "fps": 7.686,
+      "intervals": {
+        "count": 10000,
+        "total_us": 1301076488,
+        "mean_us": 130107.65,
+        "min_us": 38439,
+        "max_us": 3560183,
+        "p50_us": 50208,
+        "p95_us": 640824,
+        "p99_us": 746685
+      },
+      "slowest": {
+        "frame": 2612,
+        "us": 3560183,
+        "reads": 126,
+        "writes": 2
+      },
+      "ahci_lines": 79412,
+      "ahci_by_port": {
+        "5": {
+          "read": 73473
+        },
+        "4": {
+          "read": 5421,
+          "write": 518
+        }
+      },
+      "ahci_batches": {
+        "60r0w": 1025,
+        "66r2w": 256,
+        "126r2w": 3,
+        "120r0w": 1
+      },
+      "stable": {
+        "free_pages": 81421,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 1285,
+        "total_us": 859639395,
+        "mean_us": 668980.07,
+        "min_us": 568289,
+        "max_us": 3560183,
+        "p50_us": 623566,
+        "p95_us": 874852,
+        "p99_us": 1587741
+      },
+      "without_ahci": {
+        "count": 8715,
+        "total_us": 441437093,
+        "mean_us": 50652.56,
+        "min_us": 38439,
+        "max_us": 148612,
+        "p50_us": 49813,
+        "p95_us": 57105,
+        "p99_us": 62892
+      },
+      "read_only": {
+        "count": 1026,
+        "total_us": 664649860,
+        "mean_us": 647806.88,
+        "min_us": 568289,
+        "max_us": 2446466,
+        "p50_us": 612579,
+        "p95_us": 874852,
+        "p99_us": 1307993
+      },
+      "with_write": {
+        "count": 259,
+        "total_us": 194989535,
+        "mean_us": 752855.35,
+        "min_us": 636585,
+        "max_us": 3560183,
+        "p50_us": 687833,
+        "p95_us": 881804,
+        "p99_us": 3128533
+      }
+    },
+    "host": {
+      "samples": 101,
+      "first": 200,
+      "last": 10200,
+      "host_seconds": 1300.858701567,
+      "rss_kib": {
+        "first": 310456,
+        "last": 309392,
+        "min": 309368,
+        "max": 310496,
+        "delta": -1064,
+        "midpoint": 309368,
+        "second_half_min": 309368,
+        "second_half_max": 309392,
+        "second_half_delta": 24,
+        "last_change": 5800
+      },
+      "pss_kib": {
+        "first": 292648,
+        "last": 294873,
+        "min": 290828,
+        "max": 295440,
+        "delta": 2225,
+        "midpoint": 292130,
+        "second_half_min": 292127,
+        "second_half_max": 294903,
+        "second_half_delta": 2743,
+        "last_change": 10200
+      },
+      "private_kib": {
+        "first": 286128,
+        "last": 286264,
+        "min": 285612,
+        "max": 286288,
+        "delta": 136,
+        "midpoint": 286036,
+        "second_half_min": 286036,
+        "second_half_max": 286276,
+        "second_half_delta": 228,
+        "last_change": 6100
+      }
+    },
+    "device": {
+      "flips": 10000,
+      "rectangles": 25002,
+      "full": 0,
+      "partial": 25002,
+      "pixels": 457196252,
+      "res1": 5000,
+      "res3": 5000,
+      "cursor_moves": 10243,
+      "cursor_updates": 15,
+      "total_flips": 10241,
+      "total_rectangles": 25586
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 1322,
+      "writes_after_first_flip": 532,
+      "last_fnv64": "22e7ef40b331378a"
+    }
+  },
+  {
+    "board": "virtio-gpu-pci",
+    "elf": "5eb504abb8f72b2398f237688753725ad79c19507dc26589244c5216a38a87fd",
+    "smoke": false,
+    "moves": 10202,
+    "guest": {
+      "start": 200,
+      "end": 10200,
+      "completions": 10240,
+      "hover_changes": 9995,
+      "guest_seconds": 1282.041366,
+      "fps": 7.8,
+      "intervals": {
+        "count": 10000,
+        "total_us": 1282041366,
+        "mean_us": 128204.14,
+        "min_us": 39039,
+        "max_us": 3434232,
+        "p50_us": 50045,
+        "p95_us": 635952,
+        "p99_us": 743478
+      },
+      "slowest": {
+        "frame": 1268,
+        "us": 3434232,
+        "reads": 126,
+        "writes": 2
+      },
+      "ahci_lines": 78428,
+      "ahci_by_port": {
+        "5": {
+          "read": 72561
+        },
+        "4": {
+          "read": 5355,
+          "write": 512
+        }
+      },
+      "ahci_batches": {
+        "60r0w": 1013,
+        "66r2w": 254,
+        "126r2w": 2,
+        "120r0w": 1
+      },
+      "stable": {
+        "free_pages": 80422,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 1270,
+        "total_us": 840355139,
+        "mean_us": 661696.96,
+        "min_us": 560748,
+        "max_us": 3434232,
+        "p50_us": 617669,
+        "p95_us": 890669,
+        "p99_us": 1631737
+      },
+      "without_ahci": {
+        "count": 8730,
+        "total_us": 441686227,
+        "mean_us": 50594.07,
+        "min_us": 39039,
+        "max_us": 146657,
+        "p50_us": 49636,
+        "p95_us": 57495,
+        "p99_us": 63766
+      },
+      "read_only": {
+        "count": 1014,
+        "total_us": 650915408,
+        "mean_us": 641928.41,
+        "min_us": 560748,
+        "max_us": 2676670,
+        "p50_us": 606915,
+        "p95_us": 884393,
+        "p99_us": 1221177
+      },
+      "with_write": {
+        "count": 256,
+        "total_us": 189439731,
+        "mean_us": 739998.95,
+        "min_us": 631082,
+        "max_us": 3434232,
+        "p50_us": 680754,
+        "p95_us": 1029699,
+        "p99_us": 2362758
+      }
+    },
+    "host": {
+      "samples": 101,
+      "first": 200,
+      "last": 10200,
+      "host_seconds": 1281.815485299,
+      "rss_kib": {
+        "first": 309820,
+        "last": 308748,
+        "min": 308724,
+        "max": 309864,
+        "delta": -1072,
+        "midpoint": 308724,
+        "second_half_min": 308724,
+        "second_half_max": 308748,
+        "second_half_delta": 24,
+        "last_change": 6000
+      },
+      "pss_kib": {
+        "first": 291957,
+        "last": 294314,
+        "min": 290358,
+        "max": 294898,
+        "delta": 2357,
+        "midpoint": 291538,
+        "second_half_min": 291538,
+        "second_half_max": 294353,
+        "second_half_delta": 2776,
+        "last_change": 10200
+      },
+      "private_kib": {
+        "first": 285364,
+        "last": 285788,
+        "min": 285244,
+        "max": 285820,
+        "delta": 424,
+        "midpoint": 285420,
+        "second_half_min": 285420,
+        "second_half_max": 285788,
+        "second_half_delta": 368,
+        "last_change": 6000
+      }
+    },
+    "device": {
+      "flips": 10000,
+      "rectangles": 24936,
+      "full": 0,
+      "partial": 24936,
+      "pixels": 452898444,
+      "res1": 5000,
+      "res3": 5000,
+      "cursor_moves": 10241,
+      "cursor_updates": 15,
+      "total_flips": 10241,
+      "total_rectangles": 25538
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 1310,
+      "writes_after_first_flip": 528,
+      "last_fnv64": "f38b34aa30a67163"
+    }
+  }
+]

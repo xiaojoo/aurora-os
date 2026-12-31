@@ -1,0 +1,351 @@
+warning: unreachable pattern
+   --> crates/aui-text/src/lib.rs:323:51
+    |
+323 |             | '」' | '』' | '】' | '》' | '）' | '〉' | '》'
+    |                                    ----                 ^^^^ no value can reach this
+    |                                    |
+    |                                    matches all the relevant values
+    |
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `cur_w` is never read
+   --> crates/aui-text/src/lib.rs:598:21
+    |
+598 |                     cur_w = 0;
+    |                     ^^^^^^^^^ this value is reassigned later and never used
+...
+601 |                 cur_w = w;
+    |                 --------- `cur_w` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `GLYPH_COUNT` is never used
+  --> crates/aui-text/src/aui_font.rs:11:18
+   |
+11 | pub(crate) const GLYPH_COUNT: usize = 3906;
+   |                  ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: missing documentation for a function
+   --> crates/aui-text/src/lib.rs:667:1
+    |
+667 | pub fn wrap(text: &str, m: Metrics, max_w: Px) -> WrapResult {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: requested on the command line with `-W missing-docs`
+
+warning: `aui-text` (lib) generated 4 warnings
+warning: unused import: `aui_core::Rect`
+ --> crates/aui-desktop/src/tests_monitor_curves.rs:7:5
+  |
+7 | use aui_core::Rect;
+  |     ^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `App`
+ --> crates/aui-desktop/src/tests_monitor_live.rs:8:19
+  |
+8 | use crate::{rect, App, Desktop, Update};
+  |                   ^^^
+
+warning: value assigned to `sp` is never read
+    --> crates/aui-desktop/src/apps/monitor.rs:4186:22
+     |
+4186 |         let mut sp = 0usize;
+     |                      ^^^^^^ this value is reassigned later and never used
+4187 |         stack[0] = root as u8;
+4188 |         sp = 1;
+     |         ------ `sp` is overwritten here before the previous value is read
+     |
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `d` is never read
+    --> crates/aui-desktop/src/tests.rs:4597:5
+     |
+4597 |     d.wins[idx].maximized = false;
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `d` is never read
+    --> crates/aui-desktop/src/tests.rs:4761:5
+     |
+4761 |     d.settings_scroll = 0;
+     |     ^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: unused variable: `sw`
+    --> crates/aui-desktop/src/tests.rs:6566:10
+     |
+6566 |     let (sw, sh) = d.screen();
+     |          ^^ help: if this is intentional, prefix it with an underscore: `_sw`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `bg`
+    --> crates/aui-desktop/src/tests_monitor_cards.rs:1159:9
+     |
+1159 |     let bg = rgb(crate::T_BG2);
+     |         ^^ help: if this is intentional, prefix it with an underscore: `_bg`
+
+warning: method `mon_sub_item_at` is never used
+    --> crates/aui-desktop/src/lib.rs:3623:19
+     |
+2082 | impl Desktop {
+     | ------------ method in this implementation
+...
+3623 |     pub(crate) fn mon_sub_item_at(&self, x: u16, y: u16) -> Option<usize> {
+     |                   ^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `aui-desktop` (lib test) generated 8 warnings (run `cargo fix --lib -p aui-desktop --tests` to apply 4 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.95s
+     Running unittests src/lib.rs (target/debug/deps/aui_desktop-79fb49464bffd6d8)
+
+running 239 tests
+test apps::settings::tests::access_defaults_match_host_ui ... ok
+test apps::settings::tests::network_defaults_match_host_ui ... ok
+test apps::settings::tests::display_defaults_match_host_ui ... ok
+test apps::settings::tests::nav_has_twelve_items ... ok
+test apps::settings::tests::time_defaults_match_host_ui ... ok
+test apps::settings::tests::nav_first_item_is_overview ... ok
+test apps::settings::tests::power_defaults_match_host_ui ... ok
+test apps::settings::tests::nav_last_item_is_system ... ok
+test apps::settings::tests::storage_defaults_match_host_ui ... ok
+test apps::settings::tests::rebuild_index_actually_changes_state ... ok
+test apps::settings::tests::input_defaults_match_host_ui ... ok
+test apps::settings::tests::backup_now_updates_time ... ok
+test apps::settings::tests::overview_defaults_match_screenshot ... ok
+test apps::settings::tests::permille_to_percent_rounds ... ok
+test apps::settings::tests::sound_defaults_match_host_ui ... ok
+test apps::settings::tests::account_defaults_match_host_ui ... ok
+test apps::settings::tests::apps_defaults_match_host_ui ... ok
+test apps::settings::tests::nav_group_counts_match_host_ui ... ok
+test paint::tests::editor_light_tokens_meet_wcag_aa ... ok
+test settings_input::tests::only_one_input_has_focus_and_escape_blurs ... ok
+test settings_search::tests::ascii_keywords_find_chinese_settings ... ok
+test settings_search::tests::index_covers_all_three_levels ... ok
+test settings_input::tests::text_field_edits_and_backspaces_utf8 ... ok
+test tests::clock_and_uptime_formatting ... ok
+test paint::tests::cursor_hand_and_resize_arrows_keep_expected_directions ... ok
+test paint::tests::fill_round_has_analytic_corner_aa_with_hard_negative ... ok
+test paint::tests::cursor_arrow_matches_reference_pixel_grid_and_rejects_block_negative_sample ... ok
+test paint::tests::stroke_round_ring_is_antialiased_and_keeps_interior ... ok
+test paint::tests::wifi_icon_arc_sectors_are_symmetric_with_aa ... ok
+test paint::tests::fill_circle_and_avatar_have_antialiased_edge ... ok
+test tests::control_center_tiles_sliders_and_dismiss ... ok
+test tests::context_menu_desktop_icon_and_window ... ok
+test settings_search::tests::every_entry_can_be_found_by_its_own_label ... ok
+test tests::desktop_icon_free_drag_moves_clamps_and_click_still_opens ... ok
+test tests::desktop_icon_free_positions_reset_on_sort_view_and_arrange_but_not_refresh ... ok
+test tests::desktop_icons_geometry_and_size_tiers ... ok
+test tests::desktop_view_toggles_show_icons_and_auto_arrange_on_drop ... ok
+test tests::dock_focus_minimize_restore_and_active_flags ... ok
+test tests::dock_geometry_matches_host_ui ... ok
+test tests::dock_hover_preview_and_tooltip_rects ... ok
+test tests::editor_cursor_keys_selection_copy_paste_and_undo ... ok
+test tests::editor_find_bar_options_click_and_inline_layout ... ok
+test tests::editor_find_replace_panel_and_actions ... ok
+test tests::display_settings_page_clicks_drive_real_desktop_behavior ... ok
+test tests::editor_opens_readonly_file_and_blocks_save ... ok
+test tests::editor_mouse_click_drag_double_click_and_shortcuts ... ok
+test tests::display_settings_dock_left_right_positions_are_vertical_and_clickable ... ok
+test tests::desktop_icons_have_antialiased_coverage ... ok
+test tests::editor_embedded_cli_owns_input_commands_history_clear_and_close ... ok
+test tests::editor_scroll_thumb_rect_geometry_clamps_and_scales ... ok
+test tests::editor_search_finds_file_in_nested_snapshot_slot ... ok
+test tests::editor_has_no_toolbar_row_and_island_starts_below_menubar ... ok
+test tests::editor_structure_only_project_splitter_drag_stays_smooth ... ok
+test tests::editor_menubar_layout_and_all_popups_fit ... ok
+test tests::editor_paged_large_file_banner_navigation_and_requests ... ok
+test tests::editor_dark_todo_panel_uses_dark_island_not_white ... ok
+test tests::editor_go_help_terminal_and_keyboard_menu_shortcuts ... ok
+test tests::editor_menu_row_hosts_caption_dots_and_top_controls_without_titlebar ... ok
+test tests::editor_context_menu_right_click_and_actions ... ok
+test tests::editor_context_menu_item_text_vcentered_in_hover_pill ... ok
+test tests::display_settings_taskbar_style_switches_bar_and_hides_dock ... ok
+test tests::display_settings_dock_autohide_reveals_from_edge_and_hides_elsewhere ... ok
+test tests::editor_todo_preview_drag_clamps_and_selects_across_lines ... ok
+test tests::display_settings_dock_magnify_scales_hovered_icon_pixels ... ok
+test tests::editor_rail_has_no_more_button_and_keeps_two_bottom_icons ... ok
+test tests::editor_top_search_popup_filters_files_symbols_and_classes ... ok
+test tests::editor_renders_with_selection_find_and_status ... ok
+test tests::editor_typing_backspace_scroll_and_dirty ... ok
+test tests::editor_file_menu_actions_hover_and_readonly_gate ... ok
+test tests::files_mutating_model_ops_and_sort ... ok
+test tests::editor_syntax_highlight_paints_openidea_token_colors ... ok
+test tests::fs_snapshot_bridge_replaces_demo_tree_and_blocks_writes ... ok
+test tests::fs_writable_slot_queues_actions_and_keeps_root_readonly ... ok
+test tests::glass_backdrop_blur_smooths_sharp_boundary_and_respects_rounding ... ok
+test tests::icon_click_selects_then_opens ... ok
+test tests::icon_sort_orders_match_host_ui ... ok
+test tests::initial_state_matches_host_ui_defaults ... ok
+test tests::launcher_layout_tiles_and_power ... ok
+test tests::launcher_tiles_map_to_apps_and_unbuilt_tiles_noop ... ok
+test tests::memory_target_blend_span_alpha_mix ... ok
+test tests::editor_terminal_tabs_add_switch_close_and_small_radius ... ok
+test tests::monitor_footer_band_is_vertically_centered ... ok
+test tests::monitor_live_kill_emits_action ... ok
+test tests::monitor_live_parent_tree_and_connection_snapshot ... ok
+test tests::editor_todo_and_terminal_share_bottom_dock_mutually_exclusive ... ok
+test tests::desktop_icon_hover_has_no_highlight_or_border_and_selection_border_is_translucent ... ok
+test tests::monitor_snapshot_computes_cpu_permille_and_history ... ok
+test tests::apple_scrollbar_flashes_after_wheel_and_hides_after_timeout ... ok
+test tests::files_layout_and_interaction ... ok
+test tests::editor_todo_splitter_drags_resize_clamps_and_cursor ... ok
+test tests::photos_state_matches_host_ui_rules ... ok
+test tests::photos_viewer_180ms_ease_out_animation_and_dirty_rects ... ok
+test tests::photos_viewer_click_toolbar_thumbs_and_hit_zones ... ok
+test tests::photos_viewer_geometry_matches_host_ui_slint ... ok
+test tests::editor_top_search_popup_searches_current_file_content ... ok
+test tests::photos_viewer_keyboard_shortcuts_only_when_focused ... ok
+test tests::files_ui_menus_rename_search_zoom_and_trash ... ok
+test tests::photos_viewer_wheel_scroll_matches_slint_flickable_animation ... ok
+test tests::new_apps_browser_monitor_photos ... ok
+test tests::photos_viewer_wheel_zooms_preview_while_strip_keeps_scrolling ... ok
+test tests::editor_intellij_light_ide_panes_geometry_and_pixels ... ok
+test tests::editor_edit_selection_view_submenu_and_language ... ok
+test tests::right_click_view_and_sort_actions_cycle ... ok
+test tests::scaled_text_bicubic_has_no_edge_ghost_and_sharpens_gradient ... ok
+test tests::editor_menu_dropdown_and_submenu_text_vcentered ... ok
+test tests::editor_ide_project_and_maven_collapse_and_restore ... ok
+test tests::render_clipped_never_touches_outside_pixels ... ok
+test tests::settings_breadcrumb_width_fits_parent_text ... ok
+test tests::settings_default_window_height_wraps_sidebar_menu ... ok
+test tests::settings_dropdown_gap_matches_select_box_on_every_sound_row ... ok
+test tests::editor_tab_context_menu_actions_and_pin ... ok
+test tests::settings_env_toolbar_and_vpn_form_geometry_stay_aligned ... ok
+test tests::editor_terminal_context_menu_matches_openidea_and_actions ... ok
+test tests::settings_real_inputs_focus_edit_blur_and_filter_lists ... ok
+test tests::settings_revision_and_snapshot_track_click_and_slider_drag ... ok
+test tests::photos_viewer_renders_host_ui_chrome_and_picture ... ok
+test tests::photos_viewer_wheel_scrolls_strip_and_clamps ... ok
+test tests::settings_sidebar_search_types_jumps_and_blurs ... ok
+test tests::editor_structure_tool_window_scans_symbols_and_jumps ... ok
+test tests::settings_slider_drag_is_continuous_and_clamps ... ok
+test tests::editor_intellij_ide_splitters_drag_resize_clamp_and_cursor ... ok
+test tests::settings_applist_actions_stay_in_row_and_highlight_is_blue ... ok
+test tests::settings_geometry_tabs_and_controls ... ok
+test tests::taskbar_geometry_matches_host_ui ... ok
+test tests::term_state_stream_wrap_history_and_ctrl_keys ... ok
+test tests::settings_window_edge_and_corner_drag_resize ... ok
+test tests::editor_todo_tool_window_tabs_list_preview_and_jump ... ok
+test tests::settings_scrolled_cards_keep_background_past_screen_height ... ok
+test tests::terminal_focus_typing_scroll_and_clear ... ok
+test tests::render_wallpaper_shadow_and_focus_border_anchors ... ok
+test tests::settings_sidebar_uses_group_cards_and_hostui_titlebar ... ok
+test tests::editor_todo_panel_matches_design_mockup ... ok
+test tests::editor_intellij_ide_project_tree_and_controls_click ... ok
+test tests::settings_dropdown_opens_applies_choice_and_closes ... ok
+test tests::settings_appearance_has_hostui_dividers_and_percent_numbers ... ok
+test tests::editor_project_recognition_switches_panel_and_run_config ... ok
+test tests::theme_tokens_and_palette_match_host_ui ... ok
+test tests::tick_updates_clock_animations_and_dirty_rects ... ok
+test tests::titlebar_drag_clamps_and_double_click_maximizes ... ok
+test tests::update_dedup_cover_merge_and_cap ... ok
+test tests::desktop_icon_drag_dirty_matches_full_and_keeps_drop ... ok
+test tests::widgets_geometry_matches_host_ui ... ok
+test tests::win_dirty_rect_covers_full_window_shadow ... ok
+test tests::window_caption_hover_and_close_min_max ... ok
+test tests::window_default_geometry_and_stack ... ok
+test tests::terminal_new_tab_button_is_shorter_and_fits_under_tab_top ... ok
+test tests_apple_ui::dark_theme_text_and_accent_contrast_meet_wcag_aa ... ok
+test tests::desktop_context_submenu_dirty_and_edge_flip ... ok
+test tests_apple_ui::window_dot_hit_area_meets_hig_minimum_without_moving_visuals ... ok
+test tests_calendar::calendar_feature_off_returns_none_for_launcher_tile ... ok
+test tests::terminal_tab_close_hover_background_is_enlarged ... ok
+test tests::terminal_tab_icon_and_close_have_balanced_horizontal_insets ... ok
+test tests::editor_todo_preview_selection_copy_and_context_menu ... ok
+test tests::terminal_tab_round_corners_have_supersampled_aa_levels ... ok
+test tests::desktop_icon_drag_overlap_opens_bottom_app_and_restores_position ... ok
+test tests::desktop_icon_drag_ghost_follows_pointer_smoothly_and_is_translucent ... ok
+test tests_monitor_cards::monitor_cfg_group_centered_with_fixed_nav_gap_across_sizes ... ok
+test tests::terminal_header_merges_dots_into_tab_row_and_removes_top_gap ... ok
+test tests::window_shadow_gradient_is_soft ... ok
+test tests::storage_info_bridge_updates_filesystem_and_repaints ... ok
+test tests_monitor_cards::monitor_ctx_flyout_first_row_aligns_with_parent_row ... ok
+test tests::editor_module_scrollbars_project_maven_and_editor_wheel ... ok
+test tests::system_info_bridge_updates_diagnostics_and_repaints ... ok
+test tests::editor_module_scrollbars_terminal_cli_overflow_wheel_and_pixels ... ok
+test tests::terminal_selection_drag_copy_paste_and_context_menu ... ok
+test tests::editor_theme_switch_light_dark_and_repaints_palette ... ok
+test tests_calendar::calendar_launches_from_launcher_with_dayflow_window_geometry ... ok
+test tests::terminal_and_editor_caption_dots_match_settings_size_and_pitch ... ok
+test tests::widgets_and_dock_render_without_panic_on_small_screen ... ok
+test tests::terminal_active_tab_bottom_has_outward_flare_corners ... ok
+test tests::terminal_tabs_input_follows_content_and_multi_tab ... ok
+test tests_monitor_cards::monitor_cfg_nav_radius_and_text_vcenter ... ok
+test tests_monitor_cards::monitor_hist_chart_axis_labels_stay_inside_card_border ... ok
+test tests_apple_ui::monitor_empty_lists_show_hig_empty_state ... ok
+test tests_monitor_cards::monitor_hist_circled_backgrounds_match_tab_radius_and_text_vcenter ... ok
+test tests_monitor_cards::monitor_hist_segmented_text_vcenter ... ok
+test tests_monitor_cards::monitor_hist_readout_and_range_bars_even_gaps_and_centered ... ok
+test tests_monitor_cards::monitor_hist_latest_is_card_in_demo_and_live ... ok
+test tests_monitor_cards::monitor_proc_context_menu_end_group_pause_and_efficiency ... ok
+test tests_monitor_cards::monitor_history_bg2_fills_margins_and_gaps ... ok
+test tests_monitor_cards::monitor_all_tabs_align_outer_gaps_with_body ... ok
+test tests_monitor_perf::monitor_proc_page_removed_side_panel_but_keeps_gauge_hover ... ok
+test tests_monitor_cards::monitor_service_startup_conn_context_menus ... ok
+test tests_monitor_cards::monitor_proc_table_fills_full_width_and_side_panel_is_removed ... ok
+test tests_monitor_curves::monitor_sparklines_are_antialiased_and_smooth ... ok
+test tests_monitor_cards::monitor_perf_stats_grid_outer_borders_align_with_chart_card ... ok
+test tests::photos_viewer_hover_rotate_and_panel_rendering ... ok
+test tests_music::music_minimum_window_keeps_player_bar_and_top_nav_legible ... ok
+test tests_music::music_home_wheel_scroll_keeps_partial_row_painted ... ok
+test tests_music::music_launches_from_launcher_with_rustmusic_window_geometry_and_layout ... ok
+test tests::terminal_context_menu_settings_switches_white_and_vscode_dark ... ok
+test tests_monitor_cards::monitor_proc_context_menu_submenus_copy_and_detail ... ok
+test tests_qalc::qalc_click_keypad_math_and_sign_negation_and_sto ... ok
+test tests_qalc::qalc_feature_off_returns_none_for_launcher_tile ... ok
+test tests::desktop_icon_drag_gap_inserts_between_icons_and_draws_marker ... ok
+test tests_music::music_player_bar_icons_are_antialiased_and_cover_centered ... ok
+test tests_qalc::qalc_minimum_window_keeps_keypad_legible ... ok
+test tests_qalc::qalc_launches_from_launcher_with_qalculate_window_geometry_and_layout ... ok
+test tests::editor_splitter_hover_damage_repaints_full_bar_and_clears_stale_pixels ... ok
+test tests::settings_scrollbar_shows_only_when_scrollable_and_clamps_to_content ... ok
+test tests_security::security_launches_from_launcher_with_clamav_center_window_geometry ... ok
+test tests_monitor_perf::monitor_perf_detail_has_full_device_profile_and_charts ... ok
+test tests_music::music_hover_hand_cursor_and_wheel_scroll ... ok
+test tests::cursor_shape_tracks_resize_edges_and_clickable_hover ... ok
+test tests_monitor_cards::monitor_context_flyout_dirty_matches_full ... ok
+test tests_security::security_uninstall_from_store_closes_window_clears_state_and_reinstall_opens_fresh ... ok
+test tests_monitor_cards::monitor_all_tabs_top_gap_equals_process_8px_narrow ... ok
+test tests_store::store_launches_from_launcher_with_hostui_window_geometry ... ok
+test tests_monitor_perf::monitor_perf_view_segment_toggles_overview_and_detail ... ok
+test tests_security::security_wheel_and_ui_keys_scroll_logs_and_quarantine ... ok
+test tests_monitor_cards::monitor_all_tabs_top_gap_equals_process_8px ... ok
+test tests_store::store_empty_state_and_update_all_render ... ok
+test tests::partial_dirty_redraw_matches_full_render_after_interactions ... ok
+test tests_store::store_installs_progresses_and_uninstalls_independently ... ok
+test tests_monitor_perf::monitor_gauge_cards_jump_to_perf_options ... ok
+test tests_monitor_live::monitor_live_history_recent_and_30day_views_render ... ok
+test tests::settings_all_pages_and_subpages_render_and_navigate ... ok
+test tests_monitor_live::monitor_live_services_startup_are_readonly_bitmaps ... ok
+test tests_monitor_perf::monitor_perf_chart_hover_has_crosshair_tooltip_and_dirty_matches_full ... ok
+test tests_store::store_search_keyboard_esc_and_wheel_scroll ... ok
+test tests_monitor_live::monitor_live_perf_view_uses_real_snapshots ... ok
+test tests::monitor_tabs_sorting_and_end_process ... ok
+test tests_music::music_top_nav_directories_tracks_and_settings_controls ... ok
+test tests_music::music_minimize_shows_mini_player_card_and_controls_work ... ok
+test tests_security::security_all_pages_render_and_partial_redraw_matches_full ... ok
+test tests_security::security_quick_scan_from_dashboard_quarantines_and_ticks_over_desktop ... ok
+test tests_qalc::qalc_keyboard_typing_live_preview_history_and_arrow_recall ... ok
+test tests::monitor_mock_pages_interactions_and_dirty_match_full ... ok
+test tests_music::music_play_pause_next_prev_tick_seek_volume_and_toggles ... ok
+test tests::monitor_six_tabs_render_and_dirty_match_full ... ok
+test tests_monitor_cards::monitor_cfg_dropdown_opens_picks_hover_and_closes ... ok
+test tests_calendar::calendar_views_search_modal_keyboard_and_wheel ... ok
+test tests_music::music_desktop_lyrics_overlay_toggle_drag_tick_queue_and_close ... ok
+test tests_monitor_cards::monitor_hist_window_dropdown_selects_range_and_repaints_cleanly ... ok
+test tests::monitor_argus_pages_interactions_and_dirty_match_full ... ok
+test tests_music::music_search_keyboard_lyrics_page_and_dirty_repaint ... ok
+test tests_qalc::qalc_mouse_keys_pills_history_hover_and_dirty_render ... ok
+test tests_store::store_hover_cursor_and_partial_redraw_match_full ... ok
+test tests_monitor_cards::monitor_cfg_row_label_vcenter_and_capsule_only_click ... ok
+
+test result: ok. 239 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 38.52s
+

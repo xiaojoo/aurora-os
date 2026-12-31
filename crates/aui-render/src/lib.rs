@@ -136,6 +136,40 @@ pub const fn blend_over(dst: Rgba8888, src: Rgba8888) -> Rgba8888 {
     }
 }
 
+/// 窗口缓冲与输出目标的像素契约。通道位置按 `u32` 数值定义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// 绘制命令、合成中间值，预乘的 `0xRRGGBBAA`。
+    PremultipliedRgba8888,
+    /// 桌面像素与 `blend_span` 的源色，非预乘的 `0xAARRGGBB`。
+    StraightArgb8888,
+}
+
+impl PixelFormat {
+    /// 只在输入边界将源像素转为合成用预乘 RGBA。
+    pub const fn decode(self, pixel: u32) -> Rgba8888 {
+        match self {
+            Self::PremultipliedRgba8888 => Rgba8888::from_u32(pixel),
+            Self::StraightArgb8888 => Rgba8888::from_u32(pixel.rotate_left(8)).premultiply(),
+        }
+    }
+
+    /// 只在整层合成结束时编码一次。alpha 为零时透明 ARGB 的隐藏色清零。
+    pub fn encode(self, pixel: Rgba8888) -> u32 {
+        match self {
+            Self::PremultipliedRgba8888 => pixel.to_u32(),
+            Self::StraightArgb8888 => {
+                let a = u32::from(pixel.a);
+                if a == 0 {
+                    return 0;
+                }
+                let straight = |c: u8| ((u32::from(c) * 255 + a / 2) / a).min(255);
+                (a << 24) | (straight(pixel.r) << 16) | (straight(pixel.g) << 8) | straight(pixel.b)
+            }
+        }
+    }
+}
+
 /// 一块内存里的绘制目标：`&mut [u32]` + 宽高 + 步长（步长单位是**像素**，不是字节）。
 ///
 /// 构造时**不**改写你给的几何（只有 `stride` 会被抬到 `>= width`），
@@ -185,6 +219,16 @@ impl PixelTarget for MemoryTarget<'_> {
 
     fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
         self.pixel(x, y).map(|p| 0xFF00_0000 | (p & 0x00FF_FFFF))
+    }
+
+    fn writable_span(&self, y: u16, x0: u16, x1: u16) -> Option<(u16, u16)> {
+        if y >= self.height {
+            return None;
+        }
+        let row = usize::from(y).checked_mul(self.stride)?;
+        let available = self.buf.len().saturating_sub(row);
+        let end = usize::from(x1.min(self.width)).min(available) as u16;
+        (x0 < end).then_some((x0, end))
     }
 
     /// 填一条扫描线 `[x0, x1)`。
@@ -279,42 +323,14 @@ impl PixelTarget for MemoryTarget<'_> {
     /// - `x0`/`x1` 夹到 `[0, width]`；
     /// - 源图那一行越界 ⇒ 跳过那一像素（不 panic）。
     ///
-    /// **`src_x0` 是源图的行号**（不是列）：调用方把已算好的源行给进来，
-    /// 本函数只做 `[x0,x1)` 与源行对齐的 1:1 拷贝。
-    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &Image<'_>, src_x0: u16) {
-        if y >= self.height {
-            return;
-        }
-        let w = self.width;
-        let x0 = if x0 > w { w } else { x0 };
-        let x1 = if x1 > w { w } else { x1 };
-        if x0 >= x1 {
-            return;
-        }
-        let row = match (y as usize).checked_mul(self.stride) {
-            Some(r) => r,
-            None => return,
-        };
-        let mut x = x0 as usize;
-        while x < x1 as usize {
-            let idx = match row.checked_add(x) {
-                Some(i) => i,
-                None => return,
-            };
-            // 源图里的对应像素；按 dst 的绝对 x 取源
-            let px = match src.pixel((x - x0 as usize) as u16, src_x0) {
-                Some(p) => p,
-                None => {
-                    x += 1;
-                    continue;
-                }
-            };
-            match self.buf.get_mut(idx) {
-                Some(p) => *p = px,
-                None => return,
-            }
-            x += 1;
-        }
+    /// 源行 `src_y` 的第 0 列对齐目标 `x0`。
+    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &Image<'_>, src_y: u16) {
+        let Some(row) = src.row(src_y) else { return };
+        let Some((start, end)) = self.writable_span(y, x0, x1) else { return };
+        // writable_span 已验证行乘法和缓冲余量。
+        let dst = usize::from(y) * self.stride + usize::from(start);
+        let n = usize::from(end - start).min(row.len());
+        self.buf[dst..dst + n].copy_from_slice(&row[..n]);
     }
 }
 

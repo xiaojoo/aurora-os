@@ -534,9 +534,14 @@ impl OwnedSet {
         self.push_item(OwnedItem::AsMap(m))
     }
 
-    fn push_item(&mut self, it: OwnedItem) -> Result<(), mm::MmError> {
+    /// 必须在同一次独占访问中检查并写入。count() 会隐藏回收标志，不能用于准入。
+    fn append_start(&self, len: usize) -> Option<usize> {
         let n = self.n.load(Ordering::Relaxed);
-        if n & OWNED_DRAIN_BIT != 0 || n >= MAX_OWNED {
+        (n & OWNED_DRAIN_BIT == 0 && n.saturating_add(len) <= MAX_OWNED).then_some(n)
+    }
+
+    fn push_item(&mut self, it: OwnedItem) -> Result<(), mm::MmError> {
+        let Some(n) = self.append_start(1) else {
             // 满了就把刚交来的项就地丢弃：`Map` 走 `Mapping::drop` 解映射并归还页框、
             // `Lazy` 走 `LazyHandle::drop` 归还整段区间、`AsMap` 走 `AspaceMapping::drop`
             // 清叶子并还帧参考——所以这里没有泄漏——调用方拿到 `Err` 会停下这条装载路径。
@@ -544,7 +549,7 @@ impl OwnedSet {
             // `own_current`，它满了会先放锁再丢，因为 AsMap 的 Drop 要等跨 CPU 回执。
             drop(it);
             return Err(mm::MmError::Unsupported);
-        }
+        };
         self.items[n] = Some(it);
         self.n.store(n + 1, Ordering::Relaxed);
         Ok(())
@@ -926,7 +931,7 @@ fn terminate_task_checked(task: usize, expect_id: Option<u32>) -> bool {
 
 /// 释放某个槽位名下的映射。**调用前必须确认这个槽位不在本 CPU 上运行**。
 /// 退一份共享映射的页额度账（P6b 余下）。**只在放锁之后调**：它要取 VMM（proc 表在那里），
-/// 而调用点分别是 `release_owned`（已放 RUNQ）与 `own_current` 的满而丢弃分支（已 drop 守卫）。
+/// `release_owned`、`discard_asmaps` 和 `own_current` 满而丢弃时都已放 RUNQ。
 /// 退账故意放在 sched 而不是 mm：`AspaceMapping::drop` 在 memory 模块里，让它调 proc
 /// 就是 `memory → sched` 的新边，会把 sched 拖进冻结的核心环（P5c-1 实测过同形状）。
 fn refund_asmap(it: &OwnedItem) {
@@ -1708,6 +1713,10 @@ extern "C" {
     fn p1_extra_flush(addr: u64);
 }
 
+// 合成首帧和放行前修改寄存器使用相同的 TrapFrame 字段序号（每格 u64）。
+const RDI_WORD: usize = 10;
+const RIP_WORD: usize = 18;
+
 /// `TrapFrame::rflags` 相对帧底的偏移。写死一个常量比让 Rust 去 `offset_of!` 更危险，
 /// 所以这里由 `TrapFrame` 的字段序算出来，并在 `t_if_belongs_to_cpu` 里断言它仍是 20 项。
 const RFLAGS_OFF: usize = 20 * 8;
@@ -2187,6 +2196,14 @@ pub fn wake_blocked_task(gidx: usize) -> bool {
         let mut s = rq(cpu);
         let sl = slot_of(gidx);
         if matches!(s.tasks[sl].state, TaskState::Blocked(_)) {
+            // 16 号拒绝后，18 号会先撤父任务持有的入口页。尚未运行的用户线程
+            // 首次换入直接 iretq，没有可供 deliver 处理 SIGKILL 的旧中断出口。
+            // 让它只进入各 AS 共有的落脚页，下一次用户态中断仍由 deliver 收尾。
+            #[cfg(feature = "handles")]
+            if s.tasks[sl].user && s.tasks[sl].runs == 0 && signal::kill_pending(gidx)
+                && !write_blocked_register(&s.tasks[sl], StartRegister::KillLanding) {
+                return false;
+            }
             s.tasks[sl].state = TaskState::Runnable;
             wake_mark(&mut s, sl);
             true
@@ -2673,7 +2690,7 @@ pub fn init_idle() -> bool {
     let mut frame = [0u64; 23];
     frame[16] = 0;
     frame[17] = 0;
-    frame[18] = idle_entry as *const () as u64;
+    frame[RIP_WORD] = idle_entry as *const () as u64;
     frame[19] = trap::kcode_sel();
     frame[20] = 0x2; // IF 由 CPU 供（ADR-021），与 spawn 同一条规矩
     frame[21] = hi - 16;
@@ -2815,7 +2832,7 @@ fn spawn_inner(entry: fn() -> !, resident: bool) -> Result<usize, mm::MmError> {
     // cr2..rax 全 0；vector/error_code 用 0（context_load 会跳过它们）
     frame[16] = 0; // vector
     frame[17] = 0; // error_code
-    frame[18] = trampoline as *const () as u64; // rip
+    frame[RIP_WORD] = trampoline as *const () as u64; // rip
     frame[19] = trap::kcode_sel(); // cs
     // rflags 写成 **IF=0**（只剩保留位 0x2）。这不是"忘了开中断"：
     // ADR-021 规定 IF 属于 CPU，`context_load` 在换入的那一刻按本 CPU 的窗口状态改写这一位。
@@ -2930,8 +2947,8 @@ fn spawn_user_inner(entry_rip: u64, user_stack_top: u64, arg: u64, mut res: Owne
     let mut frame = [0u64; 23];
     frame[16] = 0; // vector
     frame[17] = 0; // error_code
-    frame[10] = arg; // 用户入口的第一个参数（16 号传的是 StartupInfo 的 VA）
-    frame[18] = entry_rip; // 用户代码入口
+    frame[RDI_WORD] = arg; // 用户入口的第一个参数（16 号传的是 StartupInfo 的 VA）
+    frame[RIP_WORD] = entry_rip; // 用户代码入口
     frame[19] = trap::ucode_sel(); // cs = 0x23（RPL3）
     // 与内核任务同理：IF 由 CPU 供（ADR-021），这里只留保留位 0x2。
     // 差别在于这个值会随 iretq 装进 ring3 的 rflags——用户态能收中断，是因为
@@ -3431,7 +3448,7 @@ pub fn adopt_asmaps(parent: usize, child: usize, as_slot: u16) -> Result<usize, 
     Ok(moved)
 }
 
-/// 摘掉创建者袋里"目标 AS = `as_slot`"的共享映射，锁内取走、锁外 Drop。
+/// 摘掉创建者袋里"目标 AS = `as_slot`"的共享映射，锁内取走、锁外退账并 Drop。
 /// 18 号清理启动失败半成品时用：`adopt_asmaps` 没执行过的映射仍归父任务，
 /// 只 reap 子 AS 不会把这些父袋条目交回来，重复启动会把父袋填满。
 #[cfg(feature = "handles")]
@@ -3464,6 +3481,8 @@ pub fn discard_asmaps(parent: usize, as_slot: u16) -> usize {
         };
         if let Some(it) = item {
             moved += 1;
+            // 83 号只退销毁 AS 时仍在页表里的页。这里撤掉的每块必须在此退一次。
+            refund_asmap(&it);
             drop(it);
         } else {
             break;
@@ -3772,17 +3791,28 @@ pub fn set_thread_arg(gidx: usize, arg: u64) -> bool {
     }
     let cpu = cpu_of(gidx);
     let s = rq(cpu);
-    let sl = slot_of(gidx);
-    if !matches!(s.tasks[sl].state, TaskState::Blocked(_)) || !s.tasks[sl].user {
+    write_blocked_register(&s.tasks[slot_of(gidx)], StartRegister::Argument(arg))
+}
+
+enum StartRegister {
+    Argument(u64),
+    #[cfg(feature = "handles")]
+    KillLanding,
+}
+
+// 两个调用点都持 RUNQ，在发布 Runnable 之前完成写入。
+fn write_blocked_register(task: &Task, register: StartRegister) -> bool {
+    if !matches!(task.state, TaskState::Blocked(_)) || !task.user || task.frame == 0 {
         return false;
     }
-    let f = s.tasks[sl].frame;
-    if f == 0 {
-        return false;
-    }
-    // SAFETY: f 是这条任务内核栈上的真实异常帧（spawn_user 建帧时算过 kstack_hi - TRAP_FRAME_BYTES），
-    // 23 个 u64 已映射；第 10 格是 rdi（TrapFrame 字段序），持 RUNQ 且任务是 Blocked ⇒ 无人同时在读它
-    unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) };
+    let (word, value) = match register {
+        StartRegister::Argument(arg) => (RDI_WORD, arg),
+        #[cfg(feature = "handles")]
+        StartRegister::KillLanding => (RIP_WORD, user::TRAMPOLINE_VA),
+    };
+    // SAFETY: spawn_user_inner 在该任务内核栈顶构造 8 字节对齐的 TrapFrame。
+    // 只写帧内的一个 u64（rdi 或 rip）。持 RUNQ 且目标 Blocked，换入和回收都不能并发。
+    unsafe { core::ptr::write_volatile((task.frame as *mut u64).add(word), value) };
     true
 }
 
@@ -3833,7 +3863,7 @@ pub fn set_proc_id(i: usize, pid: u16) -> bool {
 pub fn own_current(item: OwnedItem) -> Result<(), mm::MmError> {
     let me = current_id();
     let mut s = my_rq();
-    if s.tasks[slot_of(me)].owned.count() >= MAX_OWNED {
+    if s.tasks[slot_of(me)].owned.append_start(1).is_none() {
         drop(s);
         refund_asmap(&item); // 已放 RUNQ 才退账（它要取 VMM）
         drop(item);
@@ -3841,6 +3871,28 @@ pub fn own_current(item: OwnedItem) -> Result<(), mm::MmError> {
     }
     s.tasks[slot_of(me)].owned.push_item(item)
 }
+
+/// 把一批共享映射一次性挂到当前任务名下。
+///
+/// 表面对象按 16 页拆成多条 `AspaceMapping`。逐条调用 `own_current` 时，
+/// 袋子在中途满掉会留下此前已经交进去的映射，调用方无法再把它们和本次
+/// 失败原子地撤回。这里先检查整批容量，再在同一把 RUNQ 锁内搬入所有条目。
+/// 失败时保留调用方的整个批次，由调用方在锁外退还本次额度并撤映射。
+#[cfg(feature = "handles")]
+fn own_current_asmaps(blocks: &mut alloc::vec::Vec<mm::AspaceMapping>) -> Result<(), mm::MmError> {
+    let me = current_id();
+    let mut s = my_rq();
+    let owned = &mut s.tasks[slot_of(me)].owned;
+    let start = owned.append_start(blocks.len()).ok_or(mm::MmError::Unsupported)?;
+    let end = start + blocks.len();
+    // 从这里到发布计数只移动所有权。Vec 的堆缓冲由调用方在放锁后释放。
+    for (dst, m) in owned.items[start..end].iter_mut().zip(blocks.drain(..)) {
+        *dst = Some(OwnedItem::AsMap(m));
+    }
+    owned.n.store(end, Ordering::Relaxed);
+    Ok(())
+}
+
 /// 当前任务登记的 AS 槽（ADR-193）。
 ///
 /// 与 `as_slot_of_cr3(our_cr3())` 的区别：后者读**硬件 CR3**，前者读**任务记录**。

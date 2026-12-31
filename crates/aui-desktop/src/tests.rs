@@ -2318,6 +2318,155 @@ fn editor_typing_backspace_scroll_and_dirty() {
 }
 
 #[test]
+fn editor_rejected_cut_keeps_selection_and_clipboard_from_all_entry_points() {
+    let mut d = screen();
+    open_via_launcher(&mut d, 5);
+    let text = "x".repeat(512) + "Z";
+    let mut check = |route: &str, cut: fn(&mut Desktop) -> Update| {
+        d.editor.load_text(&text);
+        d.editor.clip.set("old");
+        d.on_key(0x01);
+        let selection = d.editor.selection();
+        let u = cut(&mut d);
+        assert!(update_bounds_covers(u, d.editor_status_rect()), "{route}");
+        assert_eq!(d.editor.text(), text, "{route}");
+        assert_eq!(d.editor.selection(), selection, "{route}");
+        assert_eq!(d.editor.clip.text(), "old", "{route}");
+        assert!(!d.editor.is_dirty() && !d.editor.can_undo(), "{route}");
+        assert_eq!(d.editor.notice, Some("剪贴板容量不足"), "{route}");
+    };
+    check("Ctrl+X", |d| d.on_key(0x18));
+    check("编辑菜单", |d| {
+        let (x, y) = center(d.editor_menu_button_rect(1));
+        d.on_click(x, y);
+        let (x, y) = center(d.editor_menu_entry_rect(1, 3));
+        d.on_click(x, y)
+    });
+    check("右键菜单", |d| {
+        let y = d.editor_area_rect().origin.y.0 + crate::ED_PAD_Y + 6;
+        d.on_right_click(d.editor_text_x() + 4, y);
+        assert_eq!(d.ctx.target, crate::CTX_TARGET_EDITOR);
+        let (x, y) = center(d.ctx_item_rect(2));
+        d.on_click(x, y)
+    });
+}
+
+#[test]
+fn editor_rejected_delete_and_replace_repaint_without_partial_edits() {
+    let mut d = screen();
+    open_via_launcher(&mut d, 5);
+    let text = "x".repeat(aui_editor::HIST_ARENA + 1);
+    d.editor.load_text(&text);
+    d.on_key(0x01);
+    let u = d.on_ui_key(aui_editor::UI_DELETE);
+    assert!(update_bounds_covers(u, d.editor_status_rect()));
+    assert_eq!(d.editor.selected_text(), text);
+    assert_eq!(d.editor.notice, Some("撤销历史容量不足"));
+    assert!(!d.editor.is_dirty() && !d.editor.can_undo());
+
+    // 两次替换分别增长一字节，只有第一次能放入文档，整组必须拒绝。
+    let text = "a".repeat(aui_editor::BUF_CAP - 3) + "xx";
+    d.editor.load_text(&text);
+    d.on_key(0x08);
+    type_str(&mut d, "x\tyy");
+    let selection = d.editor.selection();
+    assert_eq!(d.editor.find.total, 2);
+    let (x, y) = center(d.editor_find_all_btn_rect());
+    let u = d.on_click(x, y);
+    assert!(update_bounds_covers(u, d.editor_status_rect()));
+    assert_eq!(d.editor.byte_len(), text.len());
+    assert_eq!(d.editor.text(), text);
+    assert_eq!(d.editor.selection(), selection);
+    assert_eq!(d.editor.find.total, 2);
+    assert!(!d.editor.is_dirty() && !d.editor.can_undo());
+    assert_eq!(d.editor.notice, Some("已达缓冲区上限（8192 字节）"));
+}
+
+#[test]
+fn editor_todo_preview_overflow_preserves_shared_clipboard() {
+    let mut d = screen();
+    open_via_launcher(&mut d, 5);
+    let text = "TODO: ".to_owned() + &"x".repeat(505) + "中";
+    d.editor.load_text(&text);
+    d.editor.clip.set("old");
+    d.editor.set_selection(0, 1);
+    let selection = d.editor.selection();
+    let (x, y) = center(d.editor_rail_button_rect(3));
+    d.on_click(x, y);
+    let (x, y) = center(d.editor_todo_item_rect(0));
+    d.on_click(x, y);
+    d.on_key(0x01);
+    assert_eq!(d.editor_todo_preview_sel_range(), Some((0, text.len())));
+    let u = d.on_key(0x03);
+    assert!(update_bounds_covers(u, d.editor_status_rect()));
+    assert_eq!(d.editor.clip.text(), "old");
+    assert_eq!(d.editor.notice, Some("剪贴板容量不足"));
+    assert_eq!(d.editor_todo_preview_sel_range(), Some((0, text.len())));
+    d.on_ui_key(aui_editor::UI_DELETE);
+    assert_eq!(d.editor.text(), text);
+    assert_eq!(d.editor.selection(), selection);
+    assert_eq!(d.editor.clip.text(), "old");
+    assert!(!d.editor.is_dirty());
+}
+
+#[test]
+fn editor_draft_status_and_rejection_visible_at_minimum_width() {
+    let mut d = screen();
+    open_via_launcher(&mut d, 5);
+    d.wins[App::Editor.index()].w = d.win_min_size(App::Editor).0;
+    d.editor.load_text(&"x".repeat(aui_editor::HIST_ARENA + 1));
+    d.on_key(0x01);
+    d.on_ui_key(aui_editor::UI_DELETE);
+    let st = d.editor_status_rect();
+    let (sw, sh) = d.screen();
+    let mut buf = vec![0; sw as usize * sh as usize];
+    render_into(&d, &mut buf, st);
+    let y = st.origin.y.0 + (st.h.0 - 16) / 2;
+    // 对照完整字形，防止“已保存”误报，或选区字数、右侧信息挤掉错误提示。
+    for label in ["未修改", "撤销历史容量不足"] {
+        let w = crate::paint::text_w(label, 1);
+        let mut expected = vec![rgb(0xE9_EB_EF); w as usize * 16];
+        let mut target = MemoryTarget::new(&mut expected, w, 16, w as usize);
+        crate::paint::draw_text(&mut target, 0, 0, label, rgb(0x52_5B_68), 1);
+        let found = (st.origin.x.0..=st.origin.x.0 + st.w.0 - w).any(|x| {
+            (0..16).all(|row| {
+                let a = (y as usize + row) * sw as usize + x as usize;
+                let b = row * w as usize;
+                buf[a..a + w as usize] == expected[b..b + w as usize]
+            })
+        });
+        assert!(found, "状态栏缺少完整提示 {label}");
+    }
+}
+
+#[test]
+fn editor_draft_save_never_confirms_unwritten_changes() {
+    let mut d = screen();
+    open_via_launcher(&mut d, 5);
+    d.on_key(0x0E); // Ctrl+N
+    type_str(&mut d, "note");
+    for menu in [true, false] {
+        let u = if menu {
+            let (x, y) = center(d.editor_menu_button_rect(0));
+            d.on_click(x, y);
+            let (x, y) = center(d.editor_menu_entry_rect(0, 2));
+            d.on_click(x, y)
+        } else {
+            d.on_key(0x06); // 查找栏也不应截走 Ctrl+S。
+            d.on_key(0x13)
+        };
+        assert!(update_bounds_covers(u, d.editor_status_rect()));
+        assert_eq!(d.editor.text(), "note");
+        assert!(d.editor.is_dirty());
+        assert_eq!(d.editor.notice, Some("草稿暂不能保存"));
+    }
+    d.on_key(0x1B);
+    d.on_key(0x1A);
+    assert_eq!(d.editor.text(), "");
+    assert!(!d.editor.is_dirty());
+}
+
+#[test]
 fn editor_cursor_keys_selection_copy_paste_and_undo() {
     let mut d = screen();
     open_via_launcher(&mut d, 5);
@@ -2379,6 +2528,44 @@ fn editor_mouse_click_drag_double_click_and_shortcuts() {
     assert_eq!(d.editor.selected_text(), "待办");
     d.on_click(tx + 10, y0);
     assert_eq!(d.editor.selected_text(), "待办.txt");
+}
+
+#[test]
+fn editor_ime_paints_and_hits_the_same_candidate_cells() {
+    let mut d = screen();
+    d.open_app(App::Editor);
+    d.editor.load_text("");
+    d.settings_ui.input.keyboard_layout = 1;
+    type_str(&mut d, "sh");
+    assert_eq!(crate::paint::editor_ime_panel(&d).unwrap().h.0, crate::paint::PREEDIT_H);
+    type_str(&mut d, "i");
+    let panel = crate::paint::editor_ime_panel(&d).unwrap();
+    let layout = aui_ime::BoxLayout::compute(d.ed_ime.candidates()).unwrap();
+    let x = panel.origin.x.0;
+    let y = panel.origin.y.0 + crate::paint::PREEDIT_H;
+    let mut frame = render_full(&d);
+    let selected = px(&frame, x, y, 1280);
+    let normal = px(&frame, x + layout.cell_w, y, 1280);
+    assert_ne!(selected, normal);
+    // 只画底色和分隔线也能通过颜色比较。逐格检查内侧有文字像素。
+    let has_ink = |left, top, w, h| {
+        let bg = px(&frame, left, top, 1280);
+        (top..top + h).any(|py| (left + 1..left + w - 1).any(|xx| px(&frame, xx, py, 1280) != bg))
+    };
+    assert!(has_ink(x, panel.origin.y.0, panel.w.0, crate::paint::PREEDIT_H));
+    for i in 0..u16::from(d.ed_ime.cand_len) {
+        assert!(has_ink(x + i * layout.cell_w, y, layout.cell_w, layout.cell_h));
+    }
+    let update = d.on_ui_key(aui_editor::UI_RIGHT);
+    apply_update(&d, &mut frame, &update);
+    assert_eq!(px(&frame, x, y, 1280), normal);
+    assert_eq!(px(&frame, x + layout.cell_w, y, 1280), selected);
+    d.on_ui_key(aui_editor::UI_LEFT);
+    d.on_click(x, y - 1);
+    assert_eq!(d.editor.text(), "");
+    d.on_click(x + layout.cell_w, y);
+    assert_eq!(d.editor.text(), "时");
+    assert!(crate::paint::editor_ime_panel(&d).is_none());
 }
 
 #[test]
@@ -2778,6 +2965,104 @@ fn memory_target_blend_span_alpha_mix() {
 }
 
 #[test]
+fn span_wrappers_preserve_blend_blit_and_readback() {
+    use aui_core::{CountingTarget, Image};
+    use crate::ClipTarget;
+
+    let draw = |t: &mut dyn PixelTarget| {
+        t.fill_span(0, 0, 9, 0xff00_00ff);
+        t.blend_span(0, 1, 5, 0x80ff_0000);
+        t.blend_span(0, 1, 5, 0x0012_3456);
+        assert_eq!(t.read_pixel(2, 0), Some(0xff80_007f));
+        let src = Image {
+            width: 4,
+            height: 2,
+            stride: 5,
+            pixels: &[1, 2, 3, 4, 0, 11, 12, 13, 14],
+        };
+        t.blit_span(1, 1, 9, &src, 1);
+        t.blit_span(1, 0, 5, &src, 2); // 源行越界
+        t.fill_span(2, 0, 6, 1); // 目标行越界
+    };
+    // 6×2，行尾各有一个不能碰的哨兵。
+    let mut direct = [99; 14];
+    let mut counted = direct;
+    draw(&mut MemoryTarget::new(&mut direct, 6, 2, 7));
+    {
+        let mut mt = MemoryTarget::new(&mut counted, 6, 2, 7);
+        let mut ct = CountingTarget::new(&mut mt);
+        draw(&mut ct);
+        assert_eq!(ct.pixels(), 6 + 4 + 4);
+    }
+    assert_eq!(counted, direct);
+
+    let clip = rect(2, 0, 2, 2);
+    let mut expected = [99; 14];
+    expected[2..4].copy_from_slice(&direct[2..4]);
+    expected[9..11].copy_from_slice(&direct[9..11]);
+    assert_eq!(expected[9..11], [12, 13]);
+    let mut clipped = [99; 14];
+    let mut inside = clipped;
+    let mut outside = clipped;
+    {
+        let mut mt = MemoryTarget::new(&mut clipped, 6, 2, 7);
+        let mut view = ClipTarget::new(&mut mt, clip);
+        draw(&mut view);
+        assert_eq!(view.read_pixel(1, 0), None);
+        assert_eq!(view.read_pixel(4, 0), None);
+    }
+    assert_eq!(clipped, expected);
+    {
+        let mut mt = MemoryTarget::new(&mut inside, 6, 2, 7);
+        let mut ct = CountingTarget::new(&mut mt);
+        draw(&mut ClipTarget::new(&mut ct, clip));
+        assert_eq!(ct.pixels(), 6);
+    }
+    {
+        let mut mt = MemoryTarget::new(&mut outside, 6, 2, 7);
+        let mut view = ClipTarget::new(&mut mt, clip);
+        let mut ct = CountingTarget::new(&mut view);
+        draw(&mut ct);
+        assert_eq!((ct.pixels(), ct.bytes()), (6, 24));
+    }
+    assert_eq!(inside, expected);
+    assert_eq!(outside, expected);
+}
+
+#[test]
+fn span_wrappers_compose_source_offsets_and_reject_empty_intersections() {
+    use aui_core::{CountingTarget, Image};
+    use crate::ClipTarget;
+
+    let mut buf = [99; 6];
+    let mut mt = MemoryTarget::new(&mut buf, 6, 1, 6);
+    let mut first = ClipTarget::new(&mut mt, rect(3, 0, 3, 1));
+    let mut second = ClipTarget::new(&mut first, rect(2, 0, 4, 1));
+    let mut ct = CountingTarget::new(&mut second);
+    let src = Image { width: 5, height: 2, stride: 5, pixels: &[0, 0, 0, 0, 0, 11, 12, 13, 14] };
+    ct.blit_span(0, 1, u16::MAX, &src, 1); // 截短的最后一行，左侧裁掉两列
+    ct.blit_span(0, 0, 3, &src, 0);
+    ct.blit_span(0, 4, 3, &src, 0);
+    ct.blit_span(0, 0, 6, &Image { stride: 2, ..src }, 0);
+    ct.blit_span(0, 0, 6, &Image { stride: usize::MAX, ..src }, 1);
+    ct.fill_span(0, 0, 3, 0);
+    assert_eq!(ct.pixels(), 2);
+    assert_eq!(buf, [99, 99, 99, 13, 14, 99]);
+}
+
+#[test]
+fn span_wrappers_count_only_addressable_destination_pixels() {
+    let mut buf = [0; 6];
+    let mut mt = MemoryTarget::new(&mut buf, 4, 2, 2); // 步长修正为 4，最后一行只有两个像素
+    let mut ct = aui_core::CountingTarget::new(&mut mt);
+    ct.fill_span(0, 2, 12, 1);
+    ct.fill_span(1, 1, 4, 2);
+    ct.fill_span(2, 0, 4, 3);
+    assert_eq!(ct.pixels(), 3);
+    assert_eq!(buf, [0, 0, 1, 1, 0, 2]);
+}
+
+#[test]
 fn render_clipped_never_touches_outside_pixels() {
     let d = screen();
     let (w, h) = d.screen();
@@ -2855,6 +3140,94 @@ fn win_dirty_rect_covers_full_window_shadow() {
     assert!(dirty.origin.x.0 + dirty.w.0 >= wr.origin.x.0 + wr.w.0 + 48);
     assert!(dirty.origin.y.0 <= wr.origin.y.0.saturating_sub(26));
     assert!(dirty.origin.y.0 + dirty.h.0 >= wr.origin.y.0 + wr.h.0 + 70);
+}
+
+#[test]
+fn hardware_cursor_drag_across_seconds_keeps_local_damage_and_clock_changes() {
+    let mut d = screen();
+    d.set_hardware_cursor(true);
+    d.tick(Some(56_000_000));
+    d.on_pointer_move(262, 89, false);
+    d.on_click(262, 89);
+    d.on_pointer_move(262, 41, true);
+    d.tick(Some(56_500_000));
+    let mut frame = render_full(&d);
+
+    // 与内核同序：按住标题栏移动，再合并同一拍的时钟和小组件。
+    // 时间标签没变时，拖窗不得连带刷新整条玻璃任务栏。
+    for (y, seconds, bar) in [
+        (25, Some(57), false),
+        (25, Some(58), true),  // 按住不动，保留正常周期
+        (41, Some(59), false),
+        (25, Some(60), true),  // 00:00 → 00:01
+        (41, None, true),      // 失去标定
+        (25, Some(61), true),  // 恢复标定
+    ] {
+        let mut dirty = d.on_pointer_move(262, y, true);
+        let tick = d.tick(seconds.map(|s| s * 1_000_000u64));
+        let first = usize::from(bar);
+        assert_eq!(tick.len(), first + 2, "y={y}, seconds={seconds:?}");
+        if bar {
+            assert_eq!(tick.get(0), Some(rect(1186, 764, 84, 36)));
+        }
+        assert_eq!(tick.get(first), Some(rect(1000, 16, 262, 128)));
+        assert_eq!(tick.get(first + 1), Some(rect(1000, 154, 262, 168)));
+        dirty.merge(tick);
+        if !bar {
+            assert_eq!(dirty.len(), 1);
+            assert_eq!(dirty.get(0), Some(rect(102, 0, 1160, 652)));
+        }
+        apply_update(&d, &mut frame, &dirty);
+        let full = render_full(&d);
+        assert_eq!(
+            frame.iter().zip(full).position(|(&a, b)| a != b),
+            None,
+            "y={y}, seconds={seconds:?}"
+        );
+    }
+}
+
+#[test]
+fn hardware_cursor_files_drag_matches_full_render_and_preserves_outside_damage() {
+    let mut d = screen();
+    d.tick(Some(5_000_000)); // 固定时钟和小组件，所有像素都参与比较。
+    d.set_hardware_cursor(true);
+    d.on_pointer_move(262, 89, false);
+    assert_eq!(d.win_rect(App::Files), rect(150, 70, 1000, 560));
+    let mut frame = render_full(&d);
+    let mut down = d.on_click(262, 89);
+    down.merge(d.on_pointer_move(262, 89, true));
+    apply_update(&d, &mut frame, &down);
+    assert_eq!(d.drag, App::Files.index() as i8);
+
+    // 首次上移时旧窗阴影触及玻璃 Dock，背景模糊会传播到阴影下沿以外。
+    // Dock 内也必须与全量重绘逐像素一致。后两步阴影不再触及 Dock。
+    let dock = rect(351, 684, 578, 70);
+    assert_eq!(d.dock_rect(), dock);
+    // 独立于 Update 和设备扩绘范围计算新旧阴影并集。三个移动的上沿均裁到 0，
+    // 左右各扩 48px，底边扩 70px。松手不再移动，硬件光标不应改动扫描图。
+    for (pointer_y, held, window_y, bottom) in [
+        (41, true, 22, 700),
+        (25, true, 6, 652),
+        (41, true, 22, 652),
+        (41, false, 22, 0),
+    ] {
+        let before = frame.clone();
+        let update = d.on_pointer_move(262, pointer_y, held);
+        assert_eq!(d.win_rect(App::Files), rect(150, window_y, 1000, 560));
+        apply_update(&d, &mut frame, &update);
+        let fresh = render_full(&d);
+        let damage = rect(102, 0, 1096, bottom);
+        for (i, &pixel) in frame.iter().enumerate() {
+            let (x, y) = ((i % 1280) as u16, (i / 1280) as u16);
+            let blurred = bottom == 700 && crate::rect_contains(dock, x, y);
+            if !blurred && !crate::rect_contains(damage, x, y) {
+                assert_eq!(pixel, before[i], "窗顶 {window_y}，损伤区外 ({x},{y}) 改变");
+            }
+            assert_eq!(pixel, fresh[i], "窗顶 {window_y}，({x},{y}) 与全量重绘不符");
+        }
+    }
+    assert_eq!(d.drag, -1);
 }
 
 #[test]
@@ -3116,6 +3489,93 @@ fn files_mutating_model_ops_and_sort() {
     fp.path_edit_begin();
     assert!(!fp.open_path("/no/such/path"));
     assert_eq!(fp.dir, FileDir::Documents);
+}
+
+#[test]
+fn files_scrollbar_hover_resizes_thumb_and_repaints_whole_rail() {
+    let mut d = screen();
+    d.tick(Some(5_000_000));
+    d.set_hardware_cursor(true);
+    let card = d.files_card_rect();
+    let right = card.origin.x.0 + card.w.0;
+    let top = d.files_row_rect(0).origin.y.0;
+    let bottom = d.files_footer_rect().origin.y.0 - 2;
+    let (w, _) = d.screen();
+    let width = |frame: &[u32], y: u16, color: u32| {
+        (right - 14..right).filter(|&x| px(frame, x, y, w) == color).count()
+    };
+    let thumb = crate::accent_rgba(d.accent);
+    let track = rgb(crate::T_BTN);
+    d.files.zoom = 100; // 六项只放得下五行。
+    assert_eq!(d.files_max_rows(), 5);
+    for style in [0, 1] {
+        d.settings_ui.display.scrollbar_style = style;
+        d.files.scroll = 0;
+        d.on_pointer_move(right + 1, bottom - 4, false);
+        let mut frame = render_full(&d);
+        assert_eq!(width(&frame, top + 8, thumb), 2, "空闲，风格 {style}");
+        assert_eq!(width(&frame, bottom - 8, track), if style == 1 { 2 } else { 0 });
+        // 指针在滑块下方，不能依赖光标覆盖到滑块才重画。
+        let enter = d.on_pointer_move(right - 1, bottom - 4, false);
+        apply_update(&d, &mut frame, &enter);
+        assert_eq!(width(&frame, top + 8, thumb), 4, "悬停，风格 {style}");
+        assert_eq!(width(&frame, bottom - 8, track), if style == 1 { 8 } else { 0 });
+        assert!(frame == render_full(&d), "移入后局部重绘与全绘不符");
+        let wheel = d.on_wheel(-1);
+        apply_update(&d, &mut frame, &wheel);
+        assert_eq!(d.files.scroll, 1);
+        assert_eq!(width(&frame, top + 8, thumb), 0);
+        assert_eq!(width(&frame, bottom - 8, thumb), 4);
+        assert!(!d.scroll_flash_active(), "文件滚轮不能让别的窗口闪现滚动条");
+        let leave = d.on_pointer_move(right + 1, bottom - 4, false);
+        apply_update(&d, &mut frame, &leave);
+        assert_eq!(width(&frame, bottom - 8, thumb), 2, "滚轮后移出应立即变细");
+        assert!(frame == render_full(&d), "移出后局部重绘与全绘不符");
+    }
+}
+
+#[test]
+fn files_scrollbar_does_not_activate_rows_or_hide_them_after_maximize() {
+    let mut d = screen();
+    d.set_hardware_cursor(true);
+    d.files.zoom = 100;
+    let card = d.files_card_rect();
+    let x = card.origin.x.0 + card.w.0 - 11; // 轨道与原文件行相交处。
+    let y = center(d.files_row_rect(0)).1;
+    let initial = d.files.sel;
+    d.on_click(x, y);
+    assert_eq!(d.files.sel, initial);
+    d.on_right_click(x, y);
+    assert!(!d.files.menu_open);
+    assert_eq!(d.files.sel, initial);
+    d.on_wheel(-1);
+    assert_eq!(d.files.scroll, 1);
+    let (mx, my) = center(d.max_btn_rect(App::Files));
+    d.on_click(mx, my);
+    assert!(d.files_max_rows() >= d.files.visible_len());
+    assert_eq!(d.files.scroll, 0, "扩大窗口后第一行应恢复可见");
+    let card = d.files_card_rect();
+    let right = card.origin.x.0 + card.w.0;
+    let row = d.files_row_rect(0);
+    let y = center(row).1;
+    d.on_pointer_move(right - 11, y, false);
+    assert_eq!(d.hover_rect_at(right - 11, y), Some(row));
+    let frame = render_full(&d);
+    assert!((right - 14..right).all(|x| px(&frame, x, y, 1280) != crate::accent_rgba(d.accent)));
+
+    // 还原后再次滚到底，拖高窗口也应重新夹紧偏移。
+    let (mx, my) = center(d.max_btn_rect(App::Files));
+    d.on_click(mx, my);
+    let (x, y) = center(d.files_row_rect(0));
+    d.on_pointer_move(x, y, false);
+    d.on_wheel(-1);
+    assert_eq!(d.files.scroll, 1);
+    let win = d.win_rect(App::Files);
+    let edge_y = win.origin.y.0 + win.h.0 - 1;
+    d.on_click(x, edge_y);
+    d.on_pointer_move(x, edge_y + 80, true);
+    assert!(d.files_max_rows() >= d.files.visible_len());
+    assert_eq!(d.files.scroll, 0);
 }
 
 #[test]
@@ -4595,6 +5055,59 @@ fn settings_window_edge_and_corner_drag_resize() {
     let m = d.win_rect(app);
     assert_eq!(d.win_resize_edges(app, m.origin.x.0, m.origin.y.0 + 100), 0);
     d.wins[idx].maximized = false;
+}
+
+#[test]
+fn hardware_cursor_switch_erases_and_restores_the_software_pointer() {
+    let mut d = screen();
+    let (x, y) = (640, 24);
+    d.on_pointer_move(x, y, false);
+    let clip = d.cursor_rect(x, y);
+    let mut frame = vec![0; 1280 * 800];
+    render_into(&d, &mut frame, clip);
+    let software = frame.clone();
+    let erase = d.set_hardware_cursor(true);
+    assert_eq!(erase.bounds(), Some(clip));
+    assert!(d.set_hardware_cursor(true).is_empty());
+    apply_update(&d, &mut frame, &erase);
+    assert_ne!(px(&frame, x + 1, y + 2, 1280), px(&software, x + 1, y + 2, 1280));
+    assert!(d.on_pointer_move(832, y, false).is_empty());
+    assert_eq!(d.cursor_state(), (832, y, crate::CursorKind::Arrow));
+    assert!(d.on_pointer_move(x, y, false).is_empty());
+    let restore = d.set_hardware_cursor(false);
+    assert_eq!(restore.bounds(), Some(clip));
+    assert!(d.set_hardware_cursor(false).is_empty());
+    apply_update(&d, &mut frame, &restore);
+    assert!(frame == software, "切回软件指针后应逐像素还原");
+    assert!(!d.on_pointer_move(832, y, false).is_empty());
+}
+
+#[test]
+fn hardware_cursor_keeps_hover_damage_and_renders_transparent_argb() {
+    let mut d = screen();
+    d.set_hardware_cursor(true);
+    d.on_pointer_move(640, 24, false);
+    let mut pixels = [u32::MAX; 4096];
+    d.render_cursor(&mut pixels);
+    assert_eq!(pixels[0], 0);
+    assert_eq!(pixels[16 * 64 + 16], rgb(crate::T_BG0));
+    assert_eq!(pixels[18 * 64 + 17], 0xffff_ffff);
+
+    let button = d.dock_item_rect(1);
+    let (x, y) = center(button);
+    let enter = d.on_pointer_move(x, y, false);
+    let mut frame = vec![0; 1280 * 800];
+    assert!(enter.bounds().is_some_and(|r| crate::rect_covers(r, button)));
+    apply_update(&d, &mut frame, &enter);
+    assert_eq!(d.cursor_state(), (x, y, crate::CursorKind::Hand));
+    d.render_cursor(&mut pixels);
+    assert_eq!(pixels[16 * 64 + 16], 0xffff_ffff);
+    assert_eq!(pixels[14 * 64 + 14], 0x6600_0000 | crate::T_BG0);
+    assert_eq!(pixels[27 * 64 + 27], 0, "旧箭头尖角不应残留");
+    let leave = d.on_pointer_move(640, 24, false);
+    assert!(leave.bounds().is_some_and(|r| crate::rect_covers(r, button)));
+    apply_update(&d, &mut frame, &leave);
+    assert_eq!(d.cursor_state().2, crate::CursorKind::Arrow);
 }
 
 #[test]

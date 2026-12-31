@@ -333,6 +333,9 @@ pub enum AltTabOutcome {
 
 /// **ADR-552**：把 Alt-Tab 的一次完整交互接起来。
 ///
+/// 仅用于取得 `live` 后窗口下标没有变动的单次操作。跨事件切换时应在打开时调用
+/// [`snapshot_alttab`]，松键时调用 [`finish_alttab_handles`]，避免选中复用旧下标的窗口。
+///
 /// 调用方持有 `AltTab` 与 `live` 缓存；本函数做三件事：
 ///
 /// 1. 把 `live` 的下标→**句柄**快照（因为 `raise` 会改下标）；
@@ -346,29 +349,36 @@ pub fn finish_alttab(
     live: &[usize],
     handle_buf: &mut [u64],
 ) -> AltTabOutcome {
-    // **先快照句柄** —— 这一步必须在 `raise` 之前。
+    let n = snapshot_alttab(comp, live, handle_buf);
+    finish_alttab_handles(comp, alttab, &handle_buf[..n])
+}
+
+/// 打开切换器时冻结当前列表，返回交给 `AltTab::open` 和 `advance` 的长度。
+/// 保留每项的原始位置，失效项记为 0，不能让后面的选项补位。
+pub fn snapshot_alttab(
+    comp: &aui_compositor::Compositor,
+    live: &[usize],
+    handle_buf: &mut [u64],
+) -> usize {
     let n = live.len().min(handle_buf.len());
-    let mut i = 0usize;
-    while i < n {
-        handle_buf[i] = comp.handle(live[i]).unwrap_or(0);
-        i += 1;
+    for (&id, handle) in live.iter().zip(handle_buf.iter_mut()) {
+        *handle = comp.handle(id).unwrap_or(0);
     }
+    n
+}
 
-    // **再取选中项**。
-    let sel = match alttab.close() {
-        Some(s) => s,
-        // **未激活 ⇒ 这不是一次切换**。不要把单独按 Tab 当成切换。
-        None => return AltTabOutcome::Inactive,
+/// 松键时只解析打开时保存的句柄。关闭、重建或改变层序都不会改变选中项的身份。
+pub fn finish_alttab_handles(
+    comp: &mut aui_compositor::Compositor,
+    alttab: &mut aui_compositor::AltTab,
+    handles: &[u64],
+) -> AltTabOutcome {
+    let Some(sel) = alttab.close() else {
+        return AltTabOutcome::Inactive;
     };
-    if sel >= n {
+    let Some(&h) = handles.get(sel) else {
         return AltTabOutcome::Gone;
-    }
-
-    // **用句柄重新查** —— 而不是用 `live[sel]`。
-    let h = handle_buf[sel];
-    if h == 0 {
-        return AltTabOutcome::Gone;
-    }
+    };
     let target = match comp.find(h) {
         Some(t) => t,
         None => return AltTabOutcome::Gone,
@@ -944,13 +954,47 @@ mod tests {
         at.open(n);
         at.advance(n);   // 选中 1 = b
 
-        // **切换期间 b 被关掉**
         assert!(c.close_window(b));
 
         let out = finish_alttab(&mut c, &mut at, &live[..n], &mut hbuf);
         assert_eq!(out, AltTabOutcome::Gone, "目标已关闭必须报 Gone");
         // 而且**不能把 a 提上去**
         assert_eq!(c.window_rect(a).unwrap().origin.x.0, 0);
+    }
+
+    #[test]
+    fn alttab_follows_original_handles_across_slot_reuse() {
+        use aui_compositor::{AltTab, Compositor, Surface};
+        let mut c = Compositor::new(0);
+        let frame = Surface { pixels: &[1], stride: 1, opaque: true };
+        let r = rect(0, 0, 1, 1);
+        for _ in 0..3 {
+            let id = c.add_window(r).unwrap();
+            assert!(c.commit(id, frame));
+        }
+        let mut ids = [0; 3];
+        let mut handles = [0; 3];
+        let n = c.live_windows(&mut ids);
+        let n = snapshot_alttab(&c, &ids[..n], &mut handles);
+        let mut at = AltTab::new();
+        at.open(n);
+        at.advance(n);
+        let mut select_previous_top = at;
+        select_previous_top.advance(n);
+
+        // 原 1 号关闭，原 2 号移到 1，新窗口占用 2。两个旧下标现在都指错人。
+        assert!(c.close_window(1));
+        let replacement = c.add_window(r).unwrap();
+        assert_eq!(replacement, 2);
+        assert!(c.commit(replacement, frame));
+        c.clear_damage();
+        assert_eq!(finish_alttab_handles(&mut c, &mut at, &handles), AltTabOutcome::Gone);
+        assert!(!at.is_active() && c.damage().is_empty());
+        assert_eq!(
+            finish_alttab_handles(&mut c, &mut select_previous_top, &handles),
+            AltTabOutcome::Raised(handles[2])
+        );
+        assert_eq!(c.hit_test(r.origin).and_then(|id| c.handle(id)), Some(handles[2]));
     }
 
 

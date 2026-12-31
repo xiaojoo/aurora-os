@@ -1,0 +1,46 @@
+AUI controls | Windows Python 3.12.10 | UTF-8 | documented stdout fixture
+Offline replay only. Rust execution is owned by the integration session.
+baseline
+python -X utf8 -B verify_controls.py controls.stdout
+fixture sha256 030cfcdbd22a2d17be5b2d35193eb6be97734be9b36e201606080ebba6b85fd4
+checker sha256 fa3346893dac90a6a2106eabf638957138eab98401942200a9e43835ee799053
+exit 0
+controls.stdout 3/3
+1. Floor 26 * 125 / 100 = 32. Second row y = 11 + 2 * 32 = 75.
+scale red
+python -X utf8 -B verify_controls.py controls.stdout
+fixture sha256 174b002716b64314230e4c253010a79c14775e0b19d130123b67cb3ec2102527
+checker sha256 fa3346893dac90a6a2106eabf638957138eab98401942200a9e43835ee799053
+exit 1
+scale=125 expected 'scale=125 size=250x160 row=11,77 ok=135,88 selected=2 text=A文12 bytes=6 before=A中 attempted=B文 after=A中', got 'scale=125 size=250x160 row=11,75 ok=135,88 selected=2 text=A文12 bytes=6 before=A中 attempted=B文 after=A中'
+scale restored and byte-identical
+python -X utf8 -B verify_controls.py controls.stdout
+fixture sha256 030cfcdbd22a2d17be5b2d35193eb6be97734be9b36e201606080ebba6b85fd4
+checker sha256 fa3346893dac90a6a2106eabf638957138eab98401942200a9e43835ee799053
+exit 0
+controls.stdout 3/3
+2. Capacity assertion len(candidate.encode("utf-8")) -> len(candidate). A中 + B文 = 4 characters, 8 bytes, limit 6.
+capacity red
+python -X utf8 -B verify_controls.py controls.stdout
+fixture sha256 030cfcdbd22a2d17be5b2d35193eb6be97734be9b36e201606080ebba6b85fd4
+checker sha256 4f0f17908862ea71202cd382cd8d3ac8afc027125c2ff0532e5e0aebbaa9aaf6
+exit 1
+scale=100 expected 'scale=100 size=200x128 row=9,61 ok=94,64 selected=2 text=A文12 bytes=6 before=A中 attempted=B文 after=A中B文', got 'scale=100 size=200x128 row=9,61 ok=94,64 selected=2 text=A文12 bytes=6 before=A中 attempted=B文 after=A中'
+3/3 fixture rows retained A中. Raw fixture unchanged.
+capacity restored and byte-identical
+python -X utf8 -B verify_controls.py controls.stdout
+fixture sha256 030cfcdbd22a2d17be5b2d35193eb6be97734be9b36e201606080ebba6b85fd4
+checker sha256 fa3346893dac90a6a2106eabf638957138eab98401942200a9e43835ee799053
+exit 0
+controls.stdout 3/3
+From project root: python -X utf8 -B -m unittest discover -s doc/aui-review -p test_verify_controls.py -v
+test_character_count_then_restore (test_verify_controls.ControlsTranscriptTests.test_character_count_then_restore) ... ok
+test_documented_replay (test_verify_controls.ControlsTranscriptTests.test_documented_replay) ... ok
+test_floor_125_then_restore (test_verify_controls.ControlsTranscriptTests.test_floor_125_then_restore) ... ok
+test_rejects_pixel_and_model_drift (test_verify_controls.ControlsTranscriptTests.test_rejects_pixel_and_model_drift) ... ok
+test_requires_each_scale_once_in_order (test_verify_controls.ControlsTranscriptTests.test_requires_each_scale_once_in_order) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.170s
+
+OK

@@ -12,8 +12,9 @@ use crate::doc::{Document, BUF_CAP};
 use crate::find::{
     count_matches_opts, find_backward_opts, find_forward_opts, FindState, FIND_CAP,
 };
-use crate::history::{History, KIND_INSERT, KIND_OTHER};
+use crate::history::{History, KIND_INSERT, KIND_OTHER, UNDO_CAP};
 use crate::paged::{PageRequest, PagedState};
+use crate::save::SaveState;
 use crate::selection::Selection;
 
 /// 内核键盘驱动 UI 键槽编码：方向键/导航键基址。
@@ -55,6 +56,7 @@ pub struct Editor {
     pub(crate) sel: Selection,
     goal_col: u16,
     pub(crate) hist: History,
+    pub(crate) save: SaveState,
     /// 进程内剪贴板（Ctrl+C/X/V）。
     pub clip: Clip,
     /// 查找/替换面板状态。
@@ -76,6 +78,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         sel: Selection::caret(0),
         goal_col: NO_GOAL,
         hist: History::new(),
+        save: SaveState::EMPTY,
         clip: Clip::new(),
         find: FindState::new(),
         scroll: 0,
@@ -86,6 +89,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
 
     /// 原地重置为指定文本，避免返回大结构体临时值。
     pub fn load_text(&mut self, s: &str) {
+        self.save = SaveState::EMPTY;
         self.doc.set_text(s);
         let end = self.doc.len() as u16;
         self.sel = Selection::caret(end);
@@ -113,6 +117,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             sel: Selection::caret(end),
             goal_col: NO_GOAL,
             hist: History::new(),
+            save: SaveState::EMPTY,
             clip: Clip::new(),
             find: FindState::new(),
             scroll: 0,
@@ -153,6 +158,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         size: u32,
         at_eof: bool,
     ) {
+        self.save = SaveState::EMPTY;
         self.doc.set_text(contents);
         self.sel = Selection::caret(0);
         self.goal_col = NO_GOAL;
@@ -177,6 +183,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         back: bool,
         scroll_to_end: bool,
     ) {
+        self.save = SaveState::EMPTY;
         self.doc.set_text(contents);
         let total = self.doc.line_count();
         self.paged
@@ -417,13 +424,15 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         self.doc.byte_at_col(line, col)
     }
 
-    /// 把位置夹到 `[0, len]` 并吸附到 UTF-8 字符边界。
+    /// 把位置夹到 `[0, len]` 并向左吸附到字素簇边界。
     fn snap(&self, pos: usize) -> u16 {
-        let mut p = pos.min(self.doc.len());
-        while p > 0 && !self.doc.is_boundary(p) {
-            p -= 1;
-        }
-        p as u16
+        crate::grapheme::floor(self.doc.text(), pos) as u16
+    }
+
+    /// 编辑可能让左右两侧合为一簇。保留历史的原始字节区间，光标吸附到新簇末尾。
+    fn restore_after_edit(&mut self, after: Selection) {
+        let end = |p: u16| crate::grapheme::ceil(self.doc.text(), p as usize) as u16;
+        self.sel = Selection::range(end(after.anchor), end(after.head));
     }
 
     // -----------------------------------------------------------------------
@@ -589,7 +598,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
     pub fn select_line_at(&mut self, pos: usize) -> bool {
         let line = self.doc.line_of(self.snap(pos) as usize);
         let (s, e) = self.doc.line_bounds(line);
-        self.sel = Selection::range(s as u16, e as u16);
+        self.sel = Selection::range(s as u16, self.snap(e));
         self.goal_col = NO_GOAL;
         self.notice = None;
         true
@@ -617,7 +626,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         self.notice = None;
     }
 
-    /// 左右移动一个字符；`extend` = Shift 扩选。
+    /// 左右移动一个字素簇；`extend` = Shift 扩选。
     pub fn move_char(&mut self, right: bool, extend: bool) -> bool {
         if !extend && self.collapse_for(right) {
             return true;
@@ -774,6 +783,19 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
     // 编辑命令
     // -----------------------------------------------------------------------
 
+    /// 按完整命令核算，失败时不能截掉重做分支，也不能改动剪贴板。
+    fn edit_fits(&mut self, count: usize, removed: usize, inserted: usize) -> bool {
+        if inserted > BUF_CAP - (self.doc.len() - removed) {
+            self.notice = Some("已达缓冲区上限（8192 字节）");
+            return false;
+        }
+        if !self.hist.fits(count, removed + inserted) {
+            self.notice = Some("撤销历史容量不足");
+            return false;
+        }
+        true
+    }
+
     fn apply_replace(
         &mut self,
         at: usize,
@@ -786,44 +808,35 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         if at > len || del > len - at {
             return false;
         }
-        if len - del + ins.len() > BUF_CAP {
-            self.notice = Some("已达缓冲区上限（8192 字节）");
+        if !self.doc.is_boundary(at) || !self.doc.is_boundary(at + del)
+            || !self.edit_fits(1, del, ins.len())
+        {
             return false;
         }
-        if !self.doc.is_boundary(at) || !self.doc.is_boundary(at + del) {
-            return false;
-        }
-        let rev_before = self.hist.rev;
-        let rev_after = rev_before.wrapping_add(1);
-        let mut recorded = false;
-        if kind == KIND_INSERT && del == 0 && ins.len() == 1 {
-            let b = ins.as_bytes()[0];
-            if b != b'\n' {
-                recorded = self.hist.coalesce_insert(at, b, self.sel, sel_after, rev_after);
-            }
-        }
-        if !recorded {
-            let inserted = ins.as_bytes();
-            let removed = &self.doc.buf[at..at + del];
-            let _ = self.hist.record(
-                at,
-                removed,
-                inserted,
-                self.sel,
-                sel_after,
-                rev_before,
-                rev_after,
-                kind,
-            );
-        }
-        if !self.doc.splice(at, del, ins.as_bytes()) {
-            return false;
-        }
-        self.sel = sel_after;
-        self.goal_col = NO_GOAL;
-        self.hist.rev = rev_after;
-        self.notice = None;
+        self.commit_replace(at, del, ins, sel_after, kind);
         true
+    }
+
+    fn commit_replace(
+        &mut self,
+        at: usize,
+        del: usize,
+        ins: &str,
+        sel_after: Selection,
+        kind: u8,
+    ) {
+        self.hist.record(
+            at,
+            &self.doc.buf[at..at + del],
+            ins.as_bytes(),
+            self.sel,
+            sel_after,
+            kind,
+        );
+        self.doc.splice_validated(at, del, ins.as_bytes());
+        self.restore_after_edit(sel_after);
+        self.goal_col = NO_GOAL;
+        self.notice = None;
     }
 
     fn replace_selection_with(&mut self, ins: &str, kind: u8) -> bool {
@@ -848,6 +861,31 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         let single = self.sel.is_empty() && s.len() == 1 && s.as_bytes()[0] != b'\n';
         let kind = if single { KIND_INSERT } else { KIND_OTHER };
         self.replace_selection_with(s, kind)
+    }
+
+    /// 输入法确认的正式文本。拒绝时不修改正文和输入框，成功时正文独立撤销。
+    pub fn commit_text(&mut self, s: &str) -> bool {
+        self.input_text(s, KIND_OTHER)
+    }
+
+    /// 普通键入、候选和原拼音共用焦点路由。只有正文键入可以合并历史。
+    /// 返回是否接收了完整文本。按键是否需要重绘由 handle_edit 单独判断。
+    fn input_text(&mut self, s: &str, kind: u8) -> bool {
+        if s.is_empty() || self.edit_blocked() {
+            return false;
+        }
+        if !self.find.open {
+            return self.replace_selection_with(s, kind);
+        }
+        if !self.find.push_text(s) {
+            self.notice = Some("查找或替换内容过长");
+            return false;
+        }
+        self.notice = None;
+        if !self.find.replace_mode || self.find.focus == 0 {
+            self.find_on_query_change();
+        }
+        true
     }
 
     /// 键入一个字符。
@@ -929,7 +967,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         let multi_line = self.doc.line_of(a as usize) != self.doc.line_of(b as usize);
         if multi_line {
             let (l0, l1) = self.selected_line_block();
-            return self.indent_lines(l0, l1);
+            return self.change_indent(l0, l1, false);
         }
         let col = self.visual_col(self.sel.head as usize);
         let n = TAB_STOP - (col % TAB_STOP);
@@ -943,7 +981,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             return false;
         }
         let (l0, l1) = self.selected_line_block();
-        self.outdent_lines(l0, l1)
+        self.change_indent(l0, l1, true)
     }
 
     fn selected_line_block(&self) -> (usize, usize) {
@@ -956,80 +994,62 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         (l0, l1)
     }
 
-    fn indent_lines(&mut self, l0: usize, l1: usize) -> bool {
-        let mut sel = self.sel;
-        self.hist.begin_group();
-        let mut idx = l1 + 1;
-        let mut any = false;
-        while idx > l0 {
-            idx -= 1;
-            let at = self.doc.line_start(idx);
-            let prev = sel;
-            let mut a = sel.anchor as usize;
-            let mut h = sel.head as usize;
-            if a > at {
-                a += INDENT;
-            }
-            if h > at {
-                h += INDENT;
-            }
-            if a > BUF_CAP {
-                a = BUF_CAP;
-            }
-            if h > BUF_CAP {
-                h = BUF_CAP;
-            }
-            sel = Selection::range(a as u16, h as u16);
-            if self.apply_replace(at, 0, "    ", sel, KIND_OTHER) {
-                any = true;
-            } else {
-                self.sel = prev;
-                break;
-            }
-        }
-        self.hist.end_group();
-        any
-    }
-
-    fn outdent_lines(&mut self, l0: usize, l1: usize) -> bool {
-        let mut sel = self.sel;
-        let mut any = false;
-        self.hist.begin_group();
-        let mut idx = l1 + 1;
-        while idx > l0 {
-            idx -= 1;
-            let ls = self.doc.line_start(idx);
-            let (_, le) = self.doc.line_bounds(idx);
-            let mut del = 0usize;
-            if ls < le && self.doc.buf[ls] == b'\t' {
-                del = 1;
-            } else {
-                while ls + del < le && del < INDENT && self.doc.buf[ls + del] == b' ' {
-                    del += 1;
+    /// 只记录需要改动的行首。倒序写入时，未处理的行首位置不会改变。
+    fn change_indent(&mut self, l0: usize, l1: usize, outdent: bool) -> bool {
+        let start = self.doc.line_start(l0);
+        let end = self.doc.line_bounds(l1).1;
+        let mut starts = [0u16; UNDO_CAP];
+        let mut count = 0;
+        let mut removed = 0;
+        let mut at = start;
+        for line in self.doc.text()[start..end].split('\n') {
+            let del = Self::outdent_len(line.as_bytes());
+            if !outdent || del > 0 {
+                if count == starts.len() {
+                    self.notice = Some("撤销历史容量不足");
+                    return false;
+                }
+                starts[count] = at as u16;
+                count += 1;
+                if outdent {
+                    removed += del;
                 }
             }
-            if del == 0 {
-                continue;
-            }
-            let mut a = sel.anchor as usize;
-            let mut h = sel.head as usize;
-            if a >= ls + del {
-                a -= del;
-            } else if a > ls {
-                a = ls;
-            }
-            if h >= ls + del {
-                h -= del;
-            } else if h > ls {
-                h = ls;
-            }
-            sel = Selection::range(a as u16, h as u16);
-            if self.apply_replace(ls, del, "", sel, KIND_OTHER) {
-                any = true;
-            }
+            at += line.len() + 1;
+        }
+        let ins = if outdent { "" } else { "    " };
+        let inserted = count * ins.len();
+        if count == 0 || !self.edit_fits(count, removed, inserted) {
+            return false;
+        }
+        self.hist.begin_group(count, removed + inserted);
+        for &start in starts[..count].iter().rev() {
+            let at = start as usize;
+            let del = if outdent {
+                Self::outdent_len(&self.doc.buf[at..self.doc.len()])
+            } else {
+                0
+            };
+            let shift = |p: u16| {
+                if p <= start {
+                    p
+                } else {
+                    (p - start).saturating_sub(del as u16) + start + ins.len() as u16
+                }
+            };
+            let after = Selection::range(shift(self.sel.anchor), shift(self.sel.head));
+            self.commit_replace(at, del, ins, after, KIND_OTHER);
         }
         self.hist.end_group();
-        any
+        true
+    }
+
+    fn outdent_len(line: &[u8]) -> usize {
+        if line.first() == Some(&b'\t') {
+            1
+        } else {
+            line.iter().take(INDENT).take_while(|&&b| b == b' ').count()
+        }
     }
 
     /// 复制行（Ctrl+D；多行选区则复制整块行）。
@@ -1234,38 +1254,36 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
     // 剪贴板
     // -----------------------------------------------------------------------
 
-    /// 复制选区到进程内剪贴板。
+    /// 复制选区到进程内剪贴板。容量不足时保留原剪贴板。
     pub fn copy(&mut self) -> bool {
-        if self.sel.is_empty() {
+        let (a, b) = self.sel.ordered();
+        if a == b {
             return false;
         }
-        let truncated = {
-            let (a, b) = self.sel.ordered();
-            let (a, b) = (a as usize, b as usize);
-            let len = self.doc.len();
-            if a <= b && b <= len {
-                self.clip.set(&self.doc.text()[a..b])
-            } else {
-                false
-            }
-        };
-        self.notice = if truncated {
-            Some("剪贴板已截断（512 字节）")
-        } else {
-            None
-        };
+        if !self.clip.try_set(&self.doc.text()[a as usize..b as usize]) {
+            self.notice = Some("剪贴板容量不足");
+            return false;
+        }
+        self.notice = None;
         true
     }
 
-    /// 剪切选区。
+    /// 剪切选区。全部检查通过后才更新剪贴板和正文。
     pub fn cut(&mut self) -> bool {
-        if self.edit_blocked() {
+        if self.edit_blocked() || self.sel.is_empty() {
             return false;
         }
-        if self.sel.is_empty() || !self.copy() {
+        let (a, b) = self.sel.ordered();
+        let del = (b - a) as usize;
+        if del > CLIP_CAP {
+            self.notice = Some("剪贴板容量不足");
             return false;
         }
-        self.replace_selection_with("", KIND_OTHER)
+        if !self.edit_fits(1, del, 0) || !self.copy() {
+            return false;
+        }
+        self.commit_replace(a as usize, del, "", Selection::caret(a), KIND_OTHER);
+        true
     }
 
     /// 粘贴剪贴板文本（替换选区）。
@@ -1353,7 +1371,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             if !self.doc.splice(e.pos as usize, e.removed_len as usize, inserted) {
                 break;
             }
-            self.sel = e.sel_after;
+            self.restore_after_edit(e.sel_after);
             self.hist.rev = e.rev_after;
             any = true;
             if group == 0 {
@@ -1365,8 +1383,9 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         any
     }
 
-    /// 标记已保存（清除未保存圆点）。
+    /// 仅由宿主在确认当前版本完整写入后调用。
     pub fn mark_saved(&mut self) {
+        self.save.pending = false;
         self.hist.mark_saved();
         self.notice = Some("已保存");
     }
@@ -1497,13 +1516,20 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         if !self.find.replace_mode || self.find.qlen == 0 {
             return false;
         }
-        let target = match self.find.current {
-            Some((s, e)) if self.sel == Selection::range(s, e) => Some((s, e)),
-            _ => None,
-        };
-        let Some((s, e)) = target else {
+        let Some((s, e)) = self.find.current else {
             return self.find_next();
         };
+        if self.sel != Selection::range(s, e) {
+            return self.find_next();
+        }
+        // 撤销可能恢复位置相同、内容不同的选区。复用全文查找规则，保留整词边界。
+        let query = self.find.query();
+        if s as usize + query.len() != e as usize
+            || find_forward_opts(self.doc.text(), query, s as usize, e as usize, self.find.options())
+                != Some(s as usize)
+        {
+            return self.find_run(s, true);
+        }
         let n = self.find.rlen as usize;
         let mut rbuf = [0u8; FIND_CAP];
         rbuf[..n].copy_from_slice(&self.find.rbuf[..n]);
@@ -1545,38 +1571,39 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             return false;
         };
         let opts = self.find.options();
-        if count_matches_opts(self.doc.text(), q, opts) == 0 {
+        // 只在原文上找非重叠匹配，避免替换内容改变后续整词边界。
+        let text = self.doc.text();
+        let mut starts = [0u16; UNDO_CAP];
+        let mut count = 0;
+        let mut from = 0;
+        while let Some(s) = find_forward_opts(text, q, from, text.len(), opts) {
+            if count == starts.len() {
+                self.notice = Some("撤销历史容量不足");
+                return false;
+            }
+            starts[count] = s as u16;
+            count += 1;
+            from = s + qn;
+        }
+        if count == 0 {
             self.notice = Some("未找到匹配");
             return false;
         }
-        self.hist.begin_group();
-        let mut from = 0usize;
-        let mut count = 0u32;
-        loop {
-            let text = self.doc.text();
-            let Some(s) = find_forward_opts(text, q, from, text.len(), opts) else {
-                break;
-            };
-            let head = s + rn;
-            if !self.apply_replace(s, qn, repl, Selection::caret(head as u16), KIND_OTHER) {
-                break;
-            }
-            count += 1;
-            from = head;
-            if count > 4096 {
-                break;
-            }
+        if !self.edit_fits(count, count * qn, count * rn) {
+            return false;
+        }
+        self.hist.begin_group(count, count * (qn + rn));
+        for (i, &start) in starts[..count].iter().enumerate() {
+            let at = start as usize - i * qn + i * rn;
+            let after = Selection::caret((at + rn) as u16);
+            self.commit_replace(at, qn, repl, after, KIND_OTHER);
         }
         self.hist.end_group();
-        if count > 0 {
-            self.find.current = None;
-            self.find.index = 0;
-            self.find.total = count_matches_opts(self.doc.text(), q, opts);
-            self.notice = Some("已全部替换");
-            true
-        } else {
-            false
-        }
+        self.find.current = None;
+        self.find.index = 0;
+        self.find.total = count_matches_opts(self.doc.text(), q, opts);
+        self.notice = Some("已全部替换");
+        true
     }
 
     /// 切换查找的 Match Case（`Aa`）开关并重新计算匹配。
@@ -1608,7 +1635,18 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
     // 键位分派
     // -----------------------------------------------------------------------
 
-    /// 处理内核字符环里的一个字节（可打印 ASCII 或 Ctrl 控制码）。
+    /// 本次被拒绝的命令要重绘提示，旧提示不能让无操作的按键看似成功。
+    fn handle_edit(&mut self, command: impl FnOnce(&mut Self) -> bool) -> bool {
+        let previous = self.notice.take();
+        if command(self) || self.notice.is_some() {
+            true
+        } else {
+            self.notice = previous;
+            false
+        }
+    }
+
+    /// 处理内核字符环里的一个字节。返回是否已处理（含需要重绘的失败提示）。
     ///
     /// 控制码约定（与 PS/2 set-1 键盘 `apply_ctrl` 一致）：
     /// `0x01` Ctrl+A 全选、`0x03` Ctrl+C、`0x06` Ctrl+F、`0x08` Ctrl+H、
@@ -1626,27 +1664,33 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             }
             return false;
         }
+        if b == 0x13 {
+            self.notice = Some("草稿暂不能保存");
+            return true;
+        }
+        if (0x20..=0x7E).contains(&b) {
+            let kind = if self.sel.is_empty() { KIND_INSERT } else { KIND_OTHER };
+            let mut utf8 = [0; 4];
+            let text = char::from(b).encode_utf8(&mut utf8);
+            return self.handle_edit(|ed| ed.input_text(text, kind));
+        }
         if self.find.open {
             return self.handle_find_byte(b);
         }
         match b {
-            0x0D | 0x0A => self.newline(),
-            0x09 => self.tab(),
-            0x7F => self.backspace(),
+            0x0D | 0x0A => self.handle_edit(Self::newline),
+            0x09 => self.handle_edit(Self::tab),
+            0x7F => self.handle_edit(Self::backspace),
             0x1B => false,
             0x01 => {
                 self.select_all();
                 true
             }
-            0x03 => self.copy(),
-            0x16 => self.paste(),
-            0x18 => self.cut(),
+            0x03 => self.handle_edit(Self::copy),
+            0x16 => self.handle_edit(Self::paste),
+            0x18 => self.handle_edit(Self::cut),
             0x1A => self.undo(),
             0x19 => self.redo(),
-            0x13 => {
-                self.mark_saved();
-                true
-            }
             0x06 => {
                 self.open_find(false);
                 true
@@ -1655,8 +1699,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
                 self.open_find(true);
                 true
             }
-            0x04 => self.duplicate_line(),
-            0x20..=0x7E => self.insert_char(b as char),
+            0x04 => self.handle_edit(Self::duplicate_line),
             _ => false,
         }
     }
@@ -1669,7 +1712,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             }
             0x0D | 0x0A => {
                 if self.find.replace_mode && self.find.focus == 1 {
-                    self.replace_current()
+                    self.handle_edit(Self::replace_current)
                 } else {
                     self.find_next()
                 }
@@ -1686,6 +1729,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             0x7F => {
                 let was_query = !(self.find.replace_mode && self.find.focus == 1);
                 if self.find.pop_char() {
+                    self.notice = None;
                     if was_query {
                         self.find_on_query_change();
                     }
@@ -1701,17 +1745,6 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
                 self.find.focus = 0;
                 self.notice = None;
                 true
-            }
-            0x20..=0x7E => {
-                let was_query = !(self.find.replace_mode && self.find.focus == 1);
-                if self.find.push_byte(b) {
-                    if was_query {
-                        self.find_on_query_change();
-                    }
-                    true
-                } else {
-                    false
-                }
             }
             _ => false,
         }
@@ -1750,14 +1783,14 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
         match code {
             0 => {
                 if ctrl {
-                    self.move_line_up()
+                    self.handle_edit(Self::move_line_up)
                 } else {
                     self.move_vertical(-1, shift)
                 }
             }
             1 => {
                 if ctrl {
-                    self.move_line_down()
+                    self.handle_edit(Self::move_line_down)
                 } else {
                     self.move_vertical(1, shift)
                 }
@@ -1792,7 +1825,7 @@ impl Editor {    /// 空编辑器（编译期常量）：`Desktop` 初始化时�
             }
             6 => self.move_vertical(-rows, shift),
             7 => self.move_vertical(rows, shift),
-            8 => self.delete_forward(),
+            8 => self.handle_edit(Self::delete_forward),
             _ => false,
         }
     }

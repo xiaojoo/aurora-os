@@ -8,6 +8,10 @@
 tools/aurora.py -text
 tools/make_fat32_mem.py -text
 
+# check-sbom-formats 逐字节核对转换器的 LF 输出，包括 Windows 检出。
+docs/release/sbom.spdx.json text eol=lf
+docs/release/sbom.cdx.json text eol=lf
+
 # 其余文件只用 text=auto，**不写 eol=lf**：本仓有 192 个 CRLF blob，
 # 强制归一会在下一次 git add --renormalize 时改写它们。
 # AOCI 的 line_ending_tolerance=true 已经容忍纯 CRLF/LF 表示差异，不需要靠 git 保证。

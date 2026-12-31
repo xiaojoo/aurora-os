@@ -1,0 +1,28 @@
+Traceback (most recent call last):
+  File "H:\plan\aurora-os\tools\aurora.py", line 16997, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "H:\plan\aurora-os\tools\aurora.py", line 16992, in main
+    return do_check(elf)
+           ^^^^^^^^^^^^^
+  File "H:\plan\aurora-os\tools\aurora.py", line 12792, in do_check
+    bad = fn()
+          ^^^^
+  File "H:\plan\aurora-os\tools\aurora.py", line 12706, in <lambda>
+    "check-lints-wired": lambda: check_lints_wired(),
+                                 ^^^^^^^^^^^^^^^^^^^
+  File "H:\plan\aurora-os\tools\aurora.py", line 7552, in check_lints_wired
+    members = workspace_members()
+              ^^^^^^^^^^^^^^^^^^^
+  File "H:\plan\aurora-os\tools\aurora.py", line 7533, in workspace_members
+    out = subprocess.run([str(CARGO), "metadata", "--format-version", "1", "--no-deps"],
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\Program\Python3.12\Lib\subprocess.py", line 548, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\Program\Python3.12\Lib\subprocess.py", line 1026, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+  File "D:\Program\Python3.12\Lib\subprocess.py", line 1538, in _execute_child
+    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。

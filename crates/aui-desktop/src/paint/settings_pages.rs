@@ -60,6 +60,10 @@ fn tile_block<T: PixelTarget>(t: &mut T, d: &Desktop, r: Rect, icon: Icon, title
     if !visible(d, r) {
         return;
     }
+    draw_tile(t, d, r, icon, title, sub);
+}
+
+fn draw_tile<T: PixelTarget>(t: &mut T, d: &Desktop, r: Rect, icon: Icon, title: &str, sub: &str) {
     let tr = rect(r.origin.x.0, r.origin.y.0, 64, 64);
     fill_round(t, tr, 16, accent_rgb(d.accent));
     draw_icon(
@@ -494,6 +498,10 @@ fn content_height_from(d: &Desktop, bottom: u16) -> u16 {
 /// 当前页可滚动的最大偏移；内容不足一屏时为 0。
 pub(crate) fn max_scroll(d: &Desktop) -> u16 {
     let m = d.settings_main_rect();
+    if d.access_page_open() {
+        return content_height_from(d, crate::settings_access::Layout::new(d).bottom)
+            .saturating_sub(m.h.0);
+    }
     let mut target = MeasureTarget {
         w: d.screen_w,
         h: d.screen_h,
@@ -1189,33 +1197,79 @@ fn page_time<T: PixelTarget>(t: &mut T, d: &Desktop) -> u16 {
     l.y
 }
 
+/// 本页只用填充与混色图元。字体、图标和控件都通过同一变换，再由 ScrollTarget 裁剪。
+struct AccessTarget<'a, T> {
+    inner: &'a mut T,
+    scale: crate::settings_access::Scale,
+    width: u16,
+}
+
+impl<T: PixelTarget> PixelTarget for AccessTarget<'_, T> {
+    fn size(&self) -> (Px, Px) {
+        (Px(self.width), Px(u16::MAX))
+    }
+
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, color: u32) {
+        let s = self.scale;
+        for line in s.y(y)..s.y(y.saturating_add(1)) {
+            self.inner.fill_span(line, s.x(x0), s.x(x1.min(self.width)), color);
+        }
+    }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, color: u32) {
+        let s = self.scale;
+        for line in s.y(y)..s.y(y.saturating_add(1)) {
+            self.inner.blend_span(line, s.x(x0), s.x(x1.min(self.width)), color);
+        }
+    }
+}
+
 fn page_access<T: PixelTarget>(t: &mut T, d: &Desktop) -> u16 {
-    let mut l = SLayout::new(d);
-    header(t, d, &mut l, Icon::Accessibility, "辅助功能", "无障碍与辅助功能");
-    let s = &d.settings_ui.access;
-    let r0 = [
-        row("减少透明度", "使用不透明的窗口与面板背景", Ctl::Toggle(s.reduce_transparency)),
-        row("减少动画", "关闭窗口与弹层的过渡动画", Ctl::Toggle(s.reduce_motion)),
-        row("高对比度", "增强文字与背景的对比度", Ctl::Toggle(s.high_contrast)),
-        row("文字大小", "全局放大界面文字", Ctl::Seg(&["小", "默认", "大"], s.text_size.min(2) as usize, 180)),
-        row("指针大小", "鼠标指针的显示尺寸", Ctl::Slider(s.cursor_size_permille)),
-    ];
-    panel_auto(t, d, &mut l, "视觉", &r0);
-    let r1 = [
-        row("单声道音频", "将左右声道合并到双耳播放", Ctl::Toggle(s.mono_audio)),
-        row("提示音视觉提醒", "系统提示音响起时闪烁屏幕", Ctl::Toggle(s.visual_alerts)),
-        row("显示字幕", "为视频与音频内容显示字幕", Ctl::Toggle(s.captions)),
-    ];
-    panel_auto(t, d, &mut l, "听觉", &r1);
-    let r2 = [
-        row("屏幕朗读", "朗读焦点所在的控件", Ctl::Toggle(s.screen_reader)),
-        row("粘滞键", "连续按两次修饰键才生效", Ctl::Toggle(s.sticky_keys)),
-        row("慢速键", "只接受长按超过 0.5 秒的按键", Ctl::Toggle(s.slow_keys)),
-        row("键盘导航", "用 Tab 与方向键在控件间移动", Ctl::Toggle(s.keyboard_nav)),
-        row("按键重复延迟", "按住按键多久后开始重复", Ctl::Seg(&["短", "中", "长"], s.key_repeat.min(2) as usize, 180)),
-    ];
-    panel_auto(t, d, &mut l, "交互", &r2);
-    l.y
+    use crate::settings_access::{AccessValue, Layout, GROUPS};
+    let layout = Layout::new(d);
+    let scale = layout.scale;
+    let t = &mut AccessTarget { inner: t, scale, width: layout.header.w.0 };
+    if visible(d, scale.map(layout.header)) {
+        draw_tile(t, d, layout.header, Icon::Accessibility, "辅助功能", "无障碍与辅助功能");
+    }
+    let focus = d.access_active().then_some(d.access_focus).flatten();
+    for (group, sec) in GROUPS.iter().zip(&layout.sections) {
+        if visible(d, scale.map(sec.title)) {
+            draw_text_semi(t, sec.title.origin.x.0 + 6, sec.title.origin.y.0 + 7, group.label, C_TX3, 1);
+        }
+        if !visible(d, scale.map(sec.card)) {
+            continue;
+        }
+        fill_round(t, sec.card, 8, C_CARD);
+        for (i, item) in group.items.iter().enumerate() {
+            let r = sec.rows[i];
+            if !visible(d, scale.map(r)) {
+                continue;
+            }
+            let control = item.control(r);
+            let max_x = Some(control.origin.x.0.saturating_sub(16));
+            draw_text_clipped(t, r.origin.x.0 + 16, r.origin.y.0 + 13, item.label, C_TX, 1, max_x);
+            draw_text_clipped(t, r.origin.x.0 + 16, r.origin.y.0 + 31, item.hint, C_TX3, 1, max_x);
+            d.note_settings_clickable(scale.map(control));
+            match item.value(d.settings_ui.access) {
+                AccessValue::Toggle(on) => toggle_pill(t, control, on, accent_rgba(d.accent)),
+                AccessValue::Choice(labels, selected) => draw_seg(t, control, labels, selected as usize, d.accent),
+                AccessValue::Slider(value) => {
+                    draw_slider(t, control, value, d.accent);
+                    draw_pct_right(t, r.origin.x.0 + r.w.0.saturating_sub(16), r.origin.y.0 + 23, value);
+                }
+            }
+            if focus == Some(item.id) {
+                let ring = rect(control.origin.x.0.saturating_sub(4), control.origin.y.0 - 4,
+                    control.w.0 + 8, control.h.0 + 8);
+                stroke_round(t, ring, 9, 2, accent_ink(d.accent), false);
+            }
+            if i + 1 < sec.n {
+                row_divider(t, d, r);
+            }
+        }
+    }
+    layout.bottom
 }
 
 fn page_system<T: PixelTarget>(t: &mut T, d: &Desktop) -> u16 {

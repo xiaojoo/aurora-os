@@ -3,6 +3,8 @@
 //! 对应 openidea `src/editor/core/model/document.ts` 的最小内核部分：
 //! 文本只认 `\n` 分行（LF），所有位置都是字节偏移且保证落在 UTF-8 字符边界上。
 
+use crate::grapheme::{ceil, floor, graphemes, is_boundary};
+
 /// 文档缓冲最大字节数。与旧编辑器 `ED_BUF=384` 相比可容纳真实文本片段。
 pub const BUF_CAP: usize = 8192;
 
@@ -23,15 +25,12 @@ impl Document {
 
     /// 原地覆盖文本（不构造 8 KiB 的 `Document` 临时值，避免启动栈被打穿）。
     pub fn set_text(&mut self, s: &str) {
-        let mut n = s.len().min(BUF_CAP);
-        while n > 0 && !s.is_char_boundary(n) {
-            n -= 1;
-        }
+        let n = floor(s, BUF_CAP);
         self.buf[..n].copy_from_slice(&s.as_bytes()[..n]);
         self.len = n as u16;
     }
 
-    /// 从文本构造；超过容量时按 UTF-8 字符边界截断。
+    /// 从文本构造；超过容量时按扩展字素簇边界截断。
     pub fn from_text(s: &str) -> Self {
         let mut d = Document::new();
         d.set_text(s);
@@ -121,11 +120,11 @@ impl Document {
         line
     }
 
-    /// `bytes` 在所在行内的字符列号（0 基）。
+    /// 字节偏移在所在行内的字素簇列号（0 基）。
     pub fn col_of(&self, pos: usize) -> usize {
-        let p = pos.min(self.len as usize);
+        let p = floor(self.text(), pos);
         let ls = self.line_start(self.line_of(p));
-        self.text()[ls..p].chars().count()
+        graphemes(&self.text()[ls..p]).count()
     }
 
     /// 第 `line` 行、视觉列 `col`（Tab 按 4 列展开）对应的字节偏移。
@@ -134,14 +133,12 @@ impl Document {
         let text = self.text();
         let mut c = 0usize;
         let mut i = s;
-        while i < e {
+        let e = floor(text, e); // CRLF 内部不能停留。
+        for cluster in graphemes(&text[s..e]) {
             if c >= col {
                 return i;
             }
-            let Some(ch) = text[i..e].chars().next() else {
-                break;
-            };
-            if ch == '\t' {
+            if cluster == "\t" {
                 let next_stop = (c / 4 + 1) * 4;
                 if col < next_stop {
                     return i;
@@ -150,21 +147,18 @@ impl Document {
             } else {
                 c += 1;
             }
-            i += ch.len_utf8();
-            if c > col {
-                return i;
-            }
+            i += cluster.len();
         }
         e
     }
 
     /// 字节偏移在行内的视觉列（Tab 按 4 列展开）。
     pub fn visual_col(&self, pos: usize) -> usize {
-        let p = pos.min(self.len as usize);
+        let p = floor(self.text(), pos);
         let ls = self.line_start(self.line_of(p));
         let mut c = 0usize;
-        for ch in self.text()[ls..p].chars() {
-            if ch == '\t' {
+        for cluster in graphemes(&self.text()[ls..p]) {
+            if cluster == "\t" {
                 c = (c / 4 + 1) * 4;
             } else {
                 c += 1;
@@ -183,36 +177,19 @@ impl Document {
         i - s
     }
 
-    /// 上一个 UTF-8 字符边界（`pos` 处字符的左边界）。
+    /// 上一个默认扩展字素簇边界。
     pub fn prev_boundary(&self, pos: usize) -> usize {
-        let mut p = pos.min(self.len as usize);
-        if p == 0 {
-            return 0;
-        }
-        p -= 1;
-        while p > 0 && (self.buf[p] & 0xC0) == 0x80 {
-            p -= 1;
-        }
-        p
+        floor(self.text(), pos.min(self.len()).saturating_sub(1))
     }
 
-    /// 下一个 UTF-8 字符边界（`pos` 处字符的右边界）。
+    /// 下一个默认扩展字素簇边界。
     pub fn next_boundary(&self, pos: usize) -> usize {
-        let p = pos.min(self.len as usize);
-        if p >= self.len as usize {
-            return self.len as usize;
-        }
-        let mut q = p + 1;
-        while q < self.len as usize && (self.buf[q] & 0xC0) == 0x80 {
-            q += 1;
-        }
-        q
+        ceil(self.text(), pos.saturating_add(1))
     }
 
-    /// `pos` 是否在 UTF-8 字符边界上。
+    /// `pos` 是否在默认扩展字素簇边界上。
     pub fn is_boundary(&self, pos: usize) -> bool {
-        let p = pos.min(self.len as usize);
-        p == self.len as usize || (self.buf[p] & 0xC0) != 0x80
+        is_boundary(self.text(), pos)
     }
 
     /// 取 `pos` 处字符（`pos == len` 返回 `None`）。
@@ -220,10 +197,10 @@ impl Document {
         if pos >= self.len as usize {
             return None;
         }
-        self.text()[pos..].chars().next()
+        self.text().get(pos..)?.chars().next()
     }
 
-    /// 取 `pos` 前一个字符及其起点。
+    /// 取 `pos` 前一个字素簇的起点及其首个标量，供按词移动分类。
     pub fn char_before(&self, pos: usize) -> Option<(usize, char)> {
         if pos == 0 {
             return None;
@@ -235,11 +212,12 @@ impl Document {
     /// 把 `[at, at+del)` 替换为 `ins`；容量/边界不符时返回 `false`（不做任何修改）。
     pub(crate) fn splice(&mut self, at: usize, del: usize, ins: &[u8]) -> bool {
         let len = self.len as usize;
-        if at > len || del > len - at || !self.is_boundary(at) {
+        // 撤销插入的组合符需要拆开刚刚合并的字素簇，因此按原始 UTF-8 偏移重放。
+        if at > len || del > len - at || !self.text().is_char_boundary(at) {
             return false;
         }
         let del_end = at + del;
-        if !self.is_boundary(del_end) {
+        if !self.text().is_char_boundary(del_end) {
             return false;
         }
         if core::str::from_utf8(ins).is_err() {
@@ -249,11 +227,22 @@ impl Document {
         if new_len > BUF_CAP {
             return false;
         }
+        self.splice_validated(at, del, ins);
+        true
+    }
+
+    /// 单次编辑或整组编辑已校验 UTF-8、范围与容量后，提交不再有失败分支。
+    pub(crate) fn splice_validated(&mut self, at: usize, del: usize, ins: &[u8]) {
+        let len = self.len();
+        let del_end = at + del;
+        let new_len = len - del + ins.len();
+        debug_assert!(del_end <= len && self.text().is_char_boundary(at)
+            && self.text().is_char_boundary(del_end));
+        debug_assert!(new_len <= BUF_CAP && core::str::from_utf8(ins).is_ok());
         // 先腾出/移开尾部，再写入插入内容（copy_within 按 memmove 处理重叠）。
         self.buf.copy_within(del_end..len, at + ins.len());
         self.buf[at..at + ins.len()].copy_from_slice(ins);
         self.len = new_len as u16;
-        true
     }
 }
 

@@ -21,10 +21,11 @@ const SLIDER_INPUT_VOLUME: u8 = 6;
 const SLIDER_KEY_DELAY: u8 = 7;
 const SLIDER_KEY_SPEED: u8 = 8;
 const SLIDER_POINTER_SPEED: u8 = 9;
-const SLIDER_CURSOR_SIZE: u8 = 10;
+pub(crate) const SLIDER_CURSOR_SIZE: u8 = 10;
 
 pub(crate) fn settings_click(d: &mut Desktop, x: u16, y: u16) -> Update {
     let c = d.content_rect(App::Settings);
+    let revision = d.settings_revision();
     // 下拉浮层优先：点选项回写并关闭；点别处先收起，再照常处理这次点击。
     let had_dd = d.settings_ui.dd.open;
     let u = if had_dd {
@@ -43,7 +44,7 @@ pub(crate) fn settings_click(d: &mut Desktop, x: u16, y: u16) -> Update {
     };
     // 任何会重绘设置内容区的点击都视为一次设置状态修订：内核桥接层据此
     // 把完整快照同步到 `kernel::sysctl`（下拉选项回写也走这条路径）。
-    if !u.is_empty() {
+    if !u.is_empty() && d.settings_revision() == revision {
         d.mark_settings_changed();
     }
     u
@@ -74,6 +75,7 @@ fn settings_click_inner(d: &mut Desktop, x: u16, y: u16, c: Rect) -> Update {
     let mut i = 0usize;
     while i < SETTINGS_NAV.len() {
         if hit(d.settings_tab_rect(i), x, y) {
+            d.access_focus = None;
             d.settings_tab = i as u8;
             d.settings_ui.sub = 0;
             d.settings_scroll = 0;
@@ -110,7 +112,7 @@ fn settings_click_inner(d: &mut Desktop, x: u16, y: u16, c: Rect) -> Update {
         SettingsPage::Apps => apps_click(d, x, yc, c),
         SettingsPage::Account => account_click(d, x, yc, c),
         SettingsPage::Time => time_click(d, x, yc, c),
-        SettingsPage::Access => access_click(d, x, yc, c),
+        SettingsPage::Access => d.access_click(x, y),
         SettingsPage::System => system_click(d, x, yc, c),
     }
 }
@@ -153,7 +155,7 @@ pub(crate) fn seg_pick(row: Rect, w: u16, n: u16, x: u16) -> usize {
     (rel / sw.max(1)).min(n.saturating_sub(1) as u16) as usize
 }
 /// 滑块点击换算为千分比。
-fn slider_pick_rect(r: Rect, x: u16) -> u16 {
+pub(crate) fn slider_pick_rect(r: Rect, x: u16) -> u16 {
     let rel = x.saturating_sub(r.origin.x.0).min(r.w.0) as u32;
     ((rel * 1000) / r.w.0.max(1) as u32) as u16
 }
@@ -904,75 +906,6 @@ fn time_click(d: &mut Desktop, x: u16, y: u16, c: Rect) -> Update {
             &TIME_REG,
             s.region,
         );
-        return Update::one(c);
-    }
-    Update::none()
-}
-
-fn access_click(d: &mut Desktop, x: u16, y: u16, c: Rect) -> Update {
-    let mut l = SLayout::new(d);
-    let _ = l.header();
-    let s0 = l.section(&[60, 60, 60, 60, 60]);
-    let s1 = l.section(&[60, 60, 60]);
-    let s2 = l.section(&[60, 60, 60, 60, 60]);
-    let s = &mut d.settings_ui.access;
-    if hit_toggle(s0.rows[0], x, y) {
-        s.reduce_transparency = !s.reduce_transparency;
-        return Update::one(c);
-    }
-    if hit_toggle(s0.rows[1], x, y) {
-        s.reduce_motion = !s.reduce_motion;
-        return Update::one(c);
-    }
-    if hit_toggle(s0.rows[2], x, y) {
-        s.high_contrast = !s.high_contrast;
-        return Update::one(c);
-    }
-    if hit_seg(s0.rows[3], 180, x, y) {
-        s.text_size = seg_pick(s0.rows[3], 180, 3, x) as u8;
-        return Update::one(c);
-    }
-    if hit_slider(s0.rows[4], x, y) {
-        s.cursor_size_permille = start_slider(
-            &mut d.settings_slider_drag,
-            &mut d.settings_slider_track,
-            &mut d.settings_slider_row,
-            SLIDER_CURSOR_SIZE,
-            s0.rows[4],
-            x,
-        );
-        return Update::one(c);
-    }
-    if hit_toggle(s1.rows[0], x, y) {
-        s.mono_audio = !s.mono_audio;
-        return Update::one(c);
-    }
-    if hit_toggle(s1.rows[1], x, y) {
-        s.visual_alerts = !s.visual_alerts;
-        return Update::one(c);
-    }
-    if hit_toggle(s1.rows[2], x, y) {
-        s.captions = !s.captions;
-        return Update::one(c);
-    }
-    if hit_toggle(s2.rows[0], x, y) {
-        s.screen_reader = !s.screen_reader;
-        return Update::one(c);
-    }
-    if hit_toggle(s2.rows[1], x, y) {
-        s.sticky_keys = !s.sticky_keys;
-        return Update::one(c);
-    }
-    if hit_toggle(s2.rows[2], x, y) {
-        s.slow_keys = !s.slow_keys;
-        return Update::one(c);
-    }
-    if hit_toggle(s2.rows[3], x, y) {
-        s.keyboard_nav = !s.keyboard_nav;
-        return Update::one(c);
-    }
-    if hit_seg(s2.rows[4], 180, x, y) {
-        s.key_repeat = seg_pick(s2.rows[4], 180, 3, x) as u8;
         return Update::one(c);
     }
     Update::none()

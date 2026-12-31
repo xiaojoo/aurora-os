@@ -13,6 +13,9 @@ use crate::apps::settings::settings_sub_parent;
 use crate::settings_input::*;
 
 mod settings_pages;
+pub(crate) mod taskbar;
+#[cfg(test)]
+mod alignment_tests;
 
 // 与 host-ui theme.slint 同值的 32 位绘制色。
 const C_BG0: u32 = rgb(T_BG0);
@@ -749,21 +752,21 @@ fn glyph_char(c: char) -> char {
     }
 }
 
-fn resolve_glyph(c: char, weight: FontWeight) -> Option<aui_text::GlyphRows> {
+fn resolve_glyph(c: char, weight: FontWeight) -> aui_text::GlyphRows {
     if let Some(g) = ui_glyph(c, weight) {
-        return Some(g);
+        return g;
     }
     let alt = glyph_char(c);
     if alt != c {
-        return ui_glyph(alt, weight);
+        if let Some(g) = ui_glyph(alt, weight) {
+            return g;
+        }
     }
-    None
+    aui_text::ui_fallback(c)
 }
 
 fn char_advance(c: char, weight: FontWeight) -> u16 {
-    resolve_glyph(c, weight)
-        .map(|g| g.advance() as u16)
-        .unwrap_or_else(|| if c as u32 >= 0x1100 { 14 } else { 8 })
+    resolve_glyph(c, weight).advance() as u16
 }
 
 fn text_w_weight(s: &str, scale: u16, weight: FontWeight) -> u16 {
@@ -792,9 +795,7 @@ fn text_ink_bounds_weight(s: &str, weight: FontWeight) -> Option<(u16, u16)> {
     let mut bottom = 0u16;
     let mut any = false;
     for ch in s.chars() {
-        let Some(g) = resolve_glyph(ch, weight) else {
-            continue;
-        };
+        let g = resolve_glyph(ch, weight);
         let w = g.width();
         let mut row = 0usize;
         while row < 16 {
@@ -939,10 +940,7 @@ fn draw_text_clipped_weight<T: PixelTarget>(
     }
     if scale == 1 {
         for ch in s.chars() {
-            let Some(rows) = resolve_glyph(ch, weight) else {
-                cx = cx.saturating_add(char_advance(ch, weight) as u32);
-                continue;
-            };
+            let rows = resolve_glyph(ch, weight);
             let gw = rows.width() as i32;
             let left = rows.left() as i32;
             let adv = rows.advance() as u32;
@@ -1028,10 +1026,7 @@ fn draw_text_scaled_aa<T: PixelTarget>(
     let scale_i = scale as i32;
     let dn = 2 * scale_i;
     for ch in s.chars() {
-        let Some(rows) = resolve_glyph(ch, weight) else {
-            cx = cx.saturating_add(char_advance(ch, weight) as u32 * scale as u32);
-            continue;
-        };
+        let rows = resolve_glyph(ch, weight);
         let left = rows.left() as i32;
         let adv = rows.advance() as i32;
         let out_w = adv * scale_i;
@@ -2847,26 +2842,28 @@ fn dock_icon_color(slot: usize, d: &Desktop) -> u32 {
     }
 }
 
-fn icon_for_launcher(i: usize) -> Icon {
+/// 36px 启动器图标及其首个非透明像素行（不含阴影）。
+/// 图标的 24 单位画布留白不同，记录栅格化结果，避免每帧额外试画一次。
+fn icon_for_launcher(i: usize) -> (Icon, u16) {
     match i {
-        0 => Icon::Folder,
-        1 => Icon::Terminal,
-        2 => Icon::Monitor,
-        3 => Icon::Gear,
-        4 => Icon::Globe,
-        5 => Icon::Edit,
-        6 => Icon::Image,
-        7 => Icon::Calculator,
-        8 => Icon::Calendar,
-        9 => Icon::Music,
-        10 => Icon::Camera,
-        11 => Icon::Mail,
-        12 => Icon::Map,
-        13 => Icon::Store,
-        14 => Icon::Shield,
-        15 => Icon::Disk,
-        16 => Icon::Accessibility,
-        _ => Icon::Info,
+        0 => (Icon::Folder, 9),
+        1 => (Icon::Terminal, 3),
+        2 => (Icon::Monitor, 5),
+        3 => (Icon::Gear, 1),
+        4 => (Icon::Globe, 3),
+        5 => (Icon::Edit, 3),
+        6 => (Icon::Image, 5),
+        7 => (Icon::Calculator, 2),
+        8 => (Icon::Calendar, 3),
+        9 => (Icon::Music, 5),
+        10 => (Icon::Camera, 5),
+        11 => (Icon::Mail, 6),
+        12 => (Icon::Map, 5),
+        13 => (Icon::Store, 5),
+        14 => (Icon::Shield, 3),
+        15 => (Icon::Disk, 6),
+        16 => (Icon::Accessibility, 4),
+        _ => (Icon::Info, 4),
     }
 }
 
@@ -2999,12 +2996,20 @@ fn expand_glass_clip(d: &Desktop, clip: Rect) -> Rect {
     out
 }
 
-pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
+fn render_clip(d: &Desktop, clip: Rect) -> Option<Rect> {
     let screen = rect(0, 0, d.screen().0, d.screen().1);
-    let Some(clip) = rect_intersect(clip, screen) else {
-        return;
-    };
-    let clip = rect_intersect(expand_glass_clip(d, clip), screen).unwrap_or(clip);
+    let clip = rect_intersect(clip, screen)?;
+    rect_intersect(expand_glass_clip(d, clip), screen)
+}
+
+pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
+    let Some(clip) = render_clip(d, clip) else { return };
+    paint_below_taskbar(d, target, clip);
+    blur_backdrop(&mut ClipTarget::new(target, clip), d.taskbar_rect(), 0);
+    paint_from_taskbar(d, target, clip);
+}
+
+fn paint_below_taskbar<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
     let mut t = ClipTarget::new(target, clip);
     paint_wallpaper(d, &mut t);
     paint_watermark(d, &mut t);
@@ -3012,6 +3017,10 @@ pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
     paint_widgets(d, &mut t);
     paint_windows(d, &mut t);
     paint_music_overlays(d, &mut t);
+}
+
+fn paint_from_taskbar<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
+    let mut t = ClipTarget::new(target, clip);
     paint_taskbar(d, &mut t);
     if d.control_open {
         paint_control_center(d, &mut t);
@@ -3026,7 +3035,9 @@ pub(crate) fn render<T: PixelTarget>(d: &Desktop, target: &mut T, clip: Rect) {
     paint_icon_drag_ghost(d, &mut t);
     paint_icon_drag_insert_marker(d, &mut t);
     paint_icon_drag_tooltip(d, &mut t);
-    draw_cursor_shape(&mut t, d.ptr.0, d.ptr.1, d.cursor_shape());
+    if !d.hardware_cursor {
+        draw_cursor_shape(&mut t, d.ptr.0, d.ptr.1, d.cursor_shape());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3055,7 +3066,7 @@ fn paint_desktop_icon_art<T: PixelTarget>(
         gs,
     );
     let scale = |a: u8| -> u8 {
-        if alpha >= 255 {
+        if alpha == u8::MAX {
             a
         } else {
             ((a as u16 * alpha as u16 + 127) / 255) as u8
@@ -4325,6 +4336,18 @@ fn file_kind_visual(kind: u8, accent: u8) -> (Icon, u32) {
     }
 }
 
+/// 按 24 单位画布内的图形中点补偿，缩放后取整到像素。仅移动图标，不改命中框。
+fn centered_icon_rect(row: Rect, x: u16, size: u16, icon: Icon) -> Rect {
+    let y = row.origin.y.0 + row.h.0.saturating_sub(size) / 2;
+    let unit = (size + 12) / 24;
+    let y = match icon {
+        Icon::Folder | Icon::Search => y.saturating_sub(unit),
+        Icon::Download | Icon::Up => y + unit,
+        _ => y,
+    };
+    rect(x, y, size, size)
+}
+
 fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let wr = d.win_rect(App::Files);
     let ww = wr.w.0;
@@ -4404,12 +4427,13 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         };
         draw_icon(
             t,
-            rect(rr.origin.x.0 + 15, rr.origin.y.0 + 8, 18, 18),
+            centered_icon_rect(hl, rr.origin.x.0 + 15, 18, icons[i]),
             icons[i],
             ic,
             false,
         );
-        draw_text(t, rr.origin.x.0 + 43, rr.origin.y.0 + 9, labels[i], fg, 1);
+        let ty = text_vcenter_y(hl.origin.y.0, hl.h.0, labels[i]);
+        draw_text(t, rr.origin.x.0 + 43, ty, labels[i], fg, 1);
         if i != 4 && i != 6 && i != 7 {
             let line_y = rr.origin.y.0 + rr.h.0;
             blend_rect(
@@ -4438,12 +4462,11 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         50,
     );
     fill_round(t, sb, 8, layer);
-    let row_y = sb.origin.y.0 + 17;
     let row_cy = sb.origin.y.0 + sb.h.0 / 2;
     let sbx = sb.origin.x.0 + 10;
     draw_icon(
         t,
-        rect(sbx, row_y, 16, 16),
+        centered_icon_rect(sb, sbx, 16, Icon::Folder),
         Icon::Folder,
         accent_rgb(d.accent),
         false,
@@ -4463,7 +4486,8 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         &mut nl,
         fmt_size_bytes(d.files.visible_bytes(), &mut stmp),
     );
-    draw_text(t, sbx + 24, row_y, buf_as_str(&nb, nl), C_TX2, 1);
+    let status = buf_as_str(&nb, nl);
+    draw_text(t, sbx + 24, text_vcenter_y(sb.origin.y.0, sb.h.0, status), status, C_TX2, 1);
     let zr = d.files_zoom_rect();
     let track_x = zr.origin.x.0 + 7;
     let track_y = row_cy.saturating_sub(2);
@@ -4529,7 +4553,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     );
     draw_icon(
         t,
-        rect(sr.origin.x.0 + 10, sr.origin.y.0 + 6, 14, 14),
+        centered_icon_rect(sr, sr.origin.x.0 + 10, 14, Icon::Search),
         Icon::Search,
         if s_focus { accent_rgb(d.accent) } else { C_TX3 },
         false,
@@ -4539,7 +4563,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         draw_text(
             t,
             sr.origin.x.0 + 32,
-            sr.origin.y.0 + 5,
+            text_vcenter_y(sr.origin.y.0, sr.h.0, "搜索文件…"),
             "搜索文件…",
             C_TX3,
             1,
@@ -4582,7 +4606,8 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let rb = d.files_rename_bar_rect();
         fill_round(t, rb, 4, C_BG2);
         stroke_round(t, rb, 4, 1, C_LINE_FOCUS, false);
-        draw_text(t, rb.origin.x.0 + 12, rb.origin.y.0 + 9, "重命名", C_TX3, 1);
+        let ty = text_vcenter_y(rb.origin.y.0, rb.h.0, "重命名");
+        draw_text(t, rb.origin.x.0 + 12, ty, "重命名", C_TX3, 1);
         let tx = rb.origin.x.0 + 64;
         let cr = d.files_rename_confirm_rect();
         let xr = d.files_rename_cancel_rect();
@@ -4639,7 +4664,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         }
         draw_icon(
             t,
-            rect(tr.origin.x.0 + 10, tr.origin.y.0 + 8, 16, 16),
+            centered_icon_rect(tr, tr.origin.x.0 + 10, 16, tool_icons[ti]),
             tool_icons[ti],
             if !enabled {
                 argb(0x55, C_TX3)
@@ -4684,7 +4709,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         }
         draw_icon(
             t,
-            rect(ar.origin.x.0 + 10, ar.origin.y.0 + 9, 16, 16),
+            centered_icon_rect(ar, ar.origin.x.0 + 10, 16, actions[ai].1),
             actions[ai].1,
             accent_rgb(d.accent),
             false,
@@ -4692,7 +4717,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         draw_text(
             t,
             ar.origin.x.0 + 32,
-            ar.origin.y.0 + 9,
+            text_vcenter_y(ar.origin.y.0, ar.h.0, actions[ai].0),
             actions[ai].0,
             C_TX,
             1,
@@ -4721,7 +4746,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     );
     draw_icon(
         t,
-        rect(pr.origin.x.0 + 14, pr.origin.y.0 + 9, 16, 16),
+        centered_icon_rect(pr, pr.origin.x.0 + 14, 16, Icon::Folder),
         Icon::Folder,
         if p_active {
             accent_rgb(d.accent)
@@ -4751,7 +4776,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         draw_text_clipped(
             t,
             pr.origin.x.0 + 38,
-            pr.origin.y.0 + 9,
+            text_vcenter_y(pr.origin.y.0, pr.h.0, ps),
             ps,
             C_TX2,
             1,
@@ -4791,7 +4816,8 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     ];
     let mut ci = 0usize;
     while ci < 4 {
-        draw_text(t, hcols[ci].1, hdr.origin.y.0 + 12, hcols[ci].0, C_TX2, 1);
+        let ty = text_vcenter_y(hdr.origin.y.0, hdr.h.0, hcols[ci].0);
+        draw_text(t, hcols[ci].1, ty, hcols[ci].0, C_TX2, 1);
         let active = (ci == 0 && d.files.sort_key == FS_SORT_NAME)
             || (ci == 2 && d.files.sort_key == FS_SORT_SIZE)
             || (ci == 3 && d.files.sort_key == FS_SORT_DATE);
@@ -4823,8 +4849,8 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let icon_sz = d.files.icon_px();
     let check_w = if d.files.show_checkboxes { 34u16 } else { 0u16 };
     let row_h = d.files_row_height();
-    let list_top = hdr.origin.y.0 + hdr.h.0 + 4;
-    let list_bottom = d.files_footer_rect().origin.y.0.saturating_sub(2);
+    let rail = d.files_scroll_rail();
+    let list_top = rail.origin.y.0;
     let mut shown = 0usize;
     while shown < max_rows && scroll + shown < visible {
         let row = scroll + shown;
@@ -4869,19 +4895,18 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         }
         let (icon, ic_col) = file_kind_visual(e.kind(), d.accent);
         let ix = rr.origin.x.0 + check_w + 10;
-        let iy = rr.origin.y.0 + row_h.saturating_sub(icon_sz) / 2;
-        draw_icon(t, rect(ix, iy, icon_sz, icon_sz), icon, ic_col, false);
+        draw_icon(t, centered_icon_rect(hl, ix, icon_sz, icon), icon, ic_col, false);
         let name_x = ix + icon_sz + 10;
         let name = if d.files.show_extensions {
             e.name()
         } else {
             e.name_without_ext()
         };
-        let ty = rr.origin.y.0 + row_h.saturating_sub(16) / 2;
+        let ty = |s| text_vcenter_y(hl.origin.y.0, hl.h.0, s);
         draw_text_clipped(
             t,
             name_x,
-            ty,
+            ty(name),
             name,
             if cut { C_TX3 } else { C_TX },
             1,
@@ -4891,7 +4916,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         draw_text_clipped(
             t,
             pc.origin.x.0,
-            ty,
+            ty(perm),
             perm,
             C_TX3,
             1,
@@ -4906,7 +4931,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         draw_text_clipped(
             t,
             sc.origin.x.0,
-            ty,
+            ty(sz_s),
             sz_s,
             C_TX3,
             1,
@@ -4915,7 +4940,7 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
         draw_text_clipped(
             t,
             dc.origin.x.0,
-            ty,
+            ty(e.date_label()),
             e.date_label(),
             C_TX3,
             1,
@@ -4952,44 +4977,22 @@ fn paint_files<T: PixelTarget>(d: &Desktop, t: &mut T) {
             1,
         );
     }
-    // 竖向滚动条（行数溢出时显示）。
+    // 文件列表溢出时保留 2px 指示条。只在悬停中恢复原宽，不随滚轮计时器闪烁。
     if visible > max_rows && max_rows > 0 {
-        let track_h = list_bottom.saturating_sub(list_top);
+        let track_h = rail.h.0;
         let thumb_h = ((track_h as u32 * max_rows as u32) / visible as u32).max(18) as u16;
-        let max_scroll = visible.saturating_sub(max_rows) as u32;
+        let max_scroll = visible - max_rows;
         let thumb_y = list_top
-            + (((track_h.saturating_sub(thumb_h)) as u32 * scroll as u32) / max_scroll.max(1))
-                as u16;
+            + ((track_h - thumb_h) as usize * scroll.min(max_scroll) / max_scroll) as u16;
         let classic = d.settings_ui.display.scrollbar_style.min(1) == 1;
-        let right = card.origin.x.0 + card.w.0;
-        let hot = rect_contains(
-            rect(right.saturating_sub(14), list_top, 14, track_h),
-            d.ptr.0,
-            d.ptr.1,
-        );
-        if classic || hot || d.scroll_flash_active() {
-            if classic {
-                fill_round(
-                    t,
-                    rect(right.saturating_sub(13), list_top, 8, track_h),
-                    4,
-                    C_BTN,
-                );
-                fill_round(
-                    t,
-                    rect(right.saturating_sub(11), thumb_y, 4, thumb_h),
-                    2,
-                    accent_rgba(d.accent),
-                );
-            } else {
-                fill_round(
-                    t,
-                    rect(right.saturating_sub(9), thumb_y, 4, thumb_h),
-                    2,
-                    accent_rgba(d.accent),
-                );
-            }
+        let hot = d.hover_is(rail);
+        let cx = rail.origin.x.0 + if classic { 5 } else { 7 };
+        if classic {
+            let r = if hot { 4 } else { 1 };
+            fill_round(t, rect(cx - r, list_top, 2 * r, track_h), r, C_BTN);
         }
+        let r = if hot { 2 } else { 1 };
+        fill_round(t, rect(cx - r, thumb_y, 2 * r, thumb_h), r, accent_rgba(d.accent));
     }
 
     // 底部状态栏：选择/项目摘要 + 通知 + 剪贴板。
@@ -5076,7 +5079,7 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
             draw_text(
                 t,
                 r.origin.x.0 + 10,
-                r.origin.y.0 + 7,
+                text_vcenter_y(r.origin.y.0, r.h.0, FS_MORE_LABELS[i]),
                 FS_MORE_LABELS[i],
                 C_TX,
                 1,
@@ -5142,11 +5145,12 @@ fn paint_files_overlays<T: PixelTarget>(d: &Desktop, t: &mut T) {
             if hov && enabled {
                 blend_round(t, r, 4, C_FLUENT_HOVER);
             }
+            let label = labels.get(i).copied().unwrap_or("");
             draw_text(
                 t,
                 r.origin.x.0 + 12,
-                r.origin.y.0 + 7,
-                labels.get(i).copied().unwrap_or(""),
+                text_vcenter_y(r.origin.y.0, r.h.0, label),
+                label,
                 if enabled { C_TX } else { C_TX3 },
                 1,
             );
@@ -5816,14 +5820,15 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
     }
     draw_icon(
         t,
-        rect(sr.origin.x.0 + 11, sr.origin.y.0 + 10, 14, 14),
+        centered_icon_rect(sr, sr.origin.x.0 + 11, 14, Icon::Search),
         Icon::Search,
         if s_focus { accent_rgb(d.accent) } else { C_TX3 },
         false,
     );
     let query = d.settings_ui.inputs.sidebar.as_str();
     if query.is_empty() {
-        draw_text(t, sr.origin.x.0 + 32, sr.origin.y.0 + 10, "搜索设置…", C_TX3, 1);
+        let ty = text_vcenter_y(sr.origin.y.0, sr.h.0, "搜索设置…");
+        draw_text(t, sr.origin.x.0 + 32, ty, "搜索设置…", C_TX3, 1);
     } else {
         draw_text_clipped(
             t,
@@ -5878,12 +5883,12 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         }
         let selected = selected_idx == i as u8;
         let hov = d.hover_is(r);
-        // 高亮块在行内缩进 3px；非最后一行底部多让 3px+1px 给分隔线（host-ui sidebar-row.slint）。
+        // 分隔线在底部留白内，组内各行的高亮与图文共用同一条中线。
         let hl = rect(
             r.origin.x.0 + 3,
             r.origin.y.0 + 3,
             r.w.0.saturating_sub(6),
-            r.h.0.saturating_sub(if is_last_in_group { 6 } else { 7 }),
+            r.h.0.saturating_sub(6),
         );
         if selected {
             fill_round(t, hl, 5, accent_rgb(d.accent));
@@ -5894,7 +5899,7 @@ fn paint_settings<T: PixelTarget>(d: &Desktop, t: &mut T) {
         let ic = if selected { sel_ink } else { C_TX2 };
         let ir_y = hl.origin.y.0 + hl.h.0.saturating_sub(18) / 2;
         draw_icon(t, rect(hl.origin.x.0 + 9, ir_y, 18, 18), NAV_ICONS[i], ic, false);
-        let tx_y = hl.origin.y.0 + hl.h.0.saturating_sub(14) / 2;
+        let tx_y = text_vcenter_y(hl.origin.y.0, hl.h.0, SETTINGS_NAV[i].2);
         draw_text(t, hl.origin.x.0 + 39, tx_y, SETTINGS_NAV[i].2, if selected { sel_ink } else { C_TX }, 1);
         if !is_last_in_group {
             blend_rect(
@@ -8166,7 +8171,7 @@ const ED_DARK: EdPalette = EdPalette {
     cli_tab_fg: rgb(0x4F_C1_FF),
     cli_sel_bg: rgb(0x26_4F_78),
     cli_sel_tx: rgb(0xFF_FF_FF),
-    search_hit: rgb(0x6E_4E_16),
+    search_hit: rgb(0x6E4E16),
 };
 
 fn edpal(d: &Desktop) -> EdPalette {
@@ -8235,85 +8240,64 @@ fn ed_lang_color(lang: aui_editor::Lang, dark: bool) -> u32 {
     }
 }
 
-/// 编辑器行的视觉宽度（按 4 列制表位展开，与 `editor_pos_at` 同口径）。
+/// 绘制、命中和光标共用每个字素簇的起点及实际像素宽度。Tab 展开到下一个
+/// 4 列制表位，组合簇只占一列，内部字形仍按字体实际进宽绘制。
+fn ed_clusters(s: &str) -> impl Iterator<Item = (usize, &str, u16)> {
+    let mut col = 0usize;
+    let mut offset = 0;
+    aui_editor::graphemes(s).map(move |cluster| {
+        let start = offset;
+        offset += cluster.len();
+        let w = if cluster == "\t" {
+            let spaces = 4 - col % 4;
+            col += spaces;
+            spaces as u16 * text_w(" ", 1).max(1)
+        } else {
+            col += 1;
+            text_w(cluster, 1)
+        };
+        (start, cluster, w)
+    })
+}
+
+pub(super) fn ed_hit_offset(line: &str, x: u16) -> usize {
+    let mut left = 0u32;
+    for (start, _, w) in ed_clusters(line) {
+        if u32::from(x) < left + u32::from(w / 2) {
+            return start;
+        }
+        left += u32::from(w);
+    }
+    line.len()
+}
+
 fn ed_visual_w(s: &str) -> u16 {
-    let space_w = text_w(" ", 1).max(1) as u32;
-    let mut col = 0u32;
-    let mut w = 0u32;
-    for ch in s.chars() {
-        if ch == '\t' {
-            let next = (col / 4 + 1) * 4;
-            w = w.saturating_add((next - col) * space_w);
-            col = next;
-        } else {
-            let mut b = [0u8; 4];
-            let cs = ch.encode_utf8(&mut b);
-            w = w.saturating_add(text_w(cs, 1) as u32);
-            col += 1;
-        }
-    }
-    w.min(u16::MAX as u32) as u16
+    ed_visual_x(s, s.len())
 }
 
-/// 行内字节偏移 `byte_off` 对应的视觉 x 偏移。
 fn ed_visual_x(s: &str, byte_off: usize) -> u16 {
-    let space_w = text_w(" ", 1).max(1) as u32;
-    let target = byte_off.min(s.len());
-    let mut col = 0u32;
-    let mut w = 0u32;
-    for (i, ch) in s.char_indices() {
-        if i >= target {
-            break;
-        }
-        if ch == '\t' {
-            let next = (col / 4 + 1) * 4;
-            w = w.saturating_add((next - col) * space_w);
-            col = next;
-        } else {
-            let mut b = [0u8; 4];
-            let cs = ch.encode_utf8(&mut b);
-            w = w.saturating_add(text_w(cs, 1) as u32);
-            col += 1;
-        }
-    }
-    w.min(u16::MAX as u32) as u16
+    ed_clusters(s)
+        .take_while(|(start, _, _)| *start < byte_off)
+        .fold(0, |x, (_, _, w)| x.saturating_add(w))
 }
 
-/// 画一段代码文本（展开 Tab 到 4 列制表位），返回新的 x 与列号。
-#[allow(clippy::too_many_arguments)]
 fn draw_code_span<T: PixelTarget>(
     t: &mut T,
     s: &str,
     mut x: u16,
     y: u16,
-    color: u32,
     clip_right: u16,
-    mut col: u32,
-) -> (u16, u32) {
-    let space_w = text_w(" ", 1).max(1) as u32;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\t' {
-            let next = (col / 4 + 1) * 4;
-            let adv = ((next - col) * space_w).min(u16::MAX as u32) as u16;
-            x = x.saturating_add(adv);
-            col = next;
-            i += 1;
-            continue;
+    mut color_at: impl FnMut(usize) -> u32,
+) {
+    for (start, cluster, w) in ed_clusters(s) {
+        if x >= clip_right {
+            break;
         }
-        let start = i;
-        while i < bytes.len() && bytes[i] != b'\t' {
-            i += 1;
+        if cluster != "\t" {
+            draw_text_clipped(t, x, y, cluster, color_at(start), 1, Some(clip_right));
         }
-        let seg = &s[start..i];
-        if x < clip_right {
-            draw_text_clipped(t, x, y, seg, color, 1, Some(clip_right));
-        }
-        x = x.saturating_add(text_w(seg, 1));
-        col += seg.chars().count() as u32;
+        x = x.saturating_add(w);
     }
-    (x, col)
 }
 
 /// 按语法 token 着色画一整行代码。
@@ -8333,32 +8317,18 @@ fn draw_code_line<T: PixelTarget>(
     if lang != aui_editor::Lang::Plain {
         n = aui_editor::highlight::tokenize_line(line, lang, state, toks);
     }
-    let mut cx = x;
-    let mut col = 0u32;
-    let mut pos = 0usize;
     let mut k = 0usize;
-    while k < n {
-        let tk = toks[k];
-        let s = (tk.start as usize).min(line.len());
-        let e = (tk.end as usize).min(line.len());
-        if s > pos {
-            let (nx, nc) = draw_code_span(t, &line[pos..s], cx, y, pal.text, clip_right, col);
-            cx = nx;
-            col = nc;
+    // 高亮词法边界可能落在组合簇内部，整簇沿用首字节的颜色。
+    draw_code_span(t, line, x, y, clip_right, |start| {
+        while k < n && usize::from(toks[k].end) <= start {
+            k += 1;
         }
-        let start = s.max(pos);
-        if e > start {
-            let (nx, nc) =
-                draw_code_span(t, &line[start..e], cx, y, ed_syn_color(tk.kind, pal), clip_right, col);
-            cx = nx;
-            col = nc;
-            pos = e;
+        if k < n && usize::from(toks[k].start) <= start {
+            ed_syn_color(toks[k].kind, pal)
+        } else {
+            pal.text
         }
-        k += 1;
-    }
-    if pos < line.len() {
-        let _ = draw_code_span(t, &line[pos..], cx, y, pal.text, clip_right, col);
-    }
+    });
 }
 
 fn paint_ed_field<T: PixelTarget>(
@@ -9728,8 +9698,16 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     } else if d.editor.is_dirty() {
         ("已修改", edpal(d).accent)
     } else {
-        ("已保存", edpal(d).fg_muted)
+        ("未修改", edpal(d).fg_muted)
     };
+
+    // 给状态和操作提示留出宽度，窄窗时优先省略辅助信息。
+    let mut lx = status.origin.x.0 + 12;
+    draw_text(t, lx, ty, state, state_color, 1);
+    lx = lx.saturating_add(text_w(state, 1)).saturating_add(10);
+    let notice = d.editor.notice.filter(|s| *s != state);
+    let notice_w = notice.map_or(0, |s| text_w("· ", 1).saturating_add(text_w(s, 1)));
+    let reserved = lx.saturating_add(notice_w).saturating_add(8);
 
     // 右侧信息项（从右往左排：语言 → 缩进 → 编码 → 换行 → 行列）。
     let mut rx = status.origin.x.0 + status.w.0.saturating_sub(10);
@@ -9765,7 +9743,7 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     while k < right_items.len() {
         let s = right_items[k];
         let w = text_w(s, 1);
-        if rx >= status.origin.x.0 + w + 10 {
+        if rx >= reserved.saturating_add(w).saturating_add(10) {
             rx = rx.saturating_sub(w);
             draw_text(
                 t,
@@ -9781,29 +9759,27 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     }
     let left_limit = rx.saturating_sub(8);
 
-    // 左侧：只读/已保存/已修改 + 选区字数 + notice。
-    let sel_len = d.editor.selection_len() as usize;
-    let mut lx = status.origin.x.0 + 12;
-    draw_text(t, lx, ty, state, state_color, 1);
-    lx = lx.saturating_add(text_w(state, 1)).saturating_add(10);
+    // 选区字数仅在不遮挡操作提示时显示。
+    let sel_len = aui_editor::graphemes(d.editor.selected_text()).count();
     if sel_len > 0 && lx < left_limit {
         let mut sb = [0u8; 40];
         let mut sn = 0usize;
         push_bytes(&mut sb, &mut sn, fmt_u32(sel_len as u32, &mut num_buf));
         push_bytes(&mut sb, &mut sn, " 字符已选");
         let s = buf_as_str(&sb, sn);
-        draw_text_clipped(t, lx, ty, s, edpal(d).fg_muted, 1, Some(left_limit));
-        lx = lx.saturating_add(text_w(s, 1)).saturating_add(10);
-    }
-    if let Some(notice) = d.editor.notice {
-        if notice != state && lx < left_limit {
-            let sep_x = lx;
-            draw_text_clipped(t, sep_x, ty, "·", edpal(d).gutter, 1, Some(left_limit));
-            let nx = sep_x.saturating_add(text_w("· ", 1));
-            draw_text_clipped(t, nx, ty, notice, edpal(d).fg_muted, 1, Some(left_limit));
+        let end = lx.saturating_add(text_w(s, 1)).saturating_add(10);
+        if end.saturating_add(notice_w) <= left_limit {
+            draw_text(t, lx, ty, s, edpal(d).fg_muted, 1);
+            lx = end;
         }
     }
+    if let Some(notice) = notice {
+        draw_text_clipped(t, lx, ty, "·", edpal(d).gutter, 1, Some(left_limit));
+        let nx = lx.saturating_add(text_w("· ", 1));
+        draw_text_clipped(t, nx, ty, notice, edpal(d).fg_muted, 1, Some(left_limit));
+    }
 
+    paint_editor_ime(d, t);
     // 浮层：快捷键参考（帮助菜单）与顶部下拉菜单（菜单最上层）。
     if d.ed_help_open {
         paint_editor_help(d, t);
@@ -9811,6 +9787,68 @@ fn paint_editor<T: PixelTarget>(d: &Desktop, t: &mut T) {
     paint_editor_menus(d, t);
     if d.ed_search_open {
         paint_editor_search(d, t);
+    }
+}
+
+pub(super) const PREEDIT_H: u16 = 24;
+
+/// 绘制和点击共用一个原点。没有匹配词时仍须显示可回车提交的拼音串。
+pub(super) fn editor_ime_panel(d: &Desktop) -> Option<Rect> {
+    if d.ed_ime.state != aui_ime::State::Composing || d.focused_app() != Some(App::Editor) {
+        return None;
+    }
+    let layout = aui_ime::BoxLayout::compute(d.ed_ime.candidates());
+    let preedit_w = text_w(d.ed_ime.composing(), 1) + 2 * aui_ime::BoxLayout::PAD;
+    let w = preedit_w.max(layout.map_or(0, |l| l.w));
+    let h = PREEDIT_H + layout.map_or(0, |l| l.h);
+    let (x, top, below) = if d.editor.find.open {
+        let (r, value) = if d.editor.find.focus == 1 {
+            (d.editor_find_replace_rect(), d.editor.find.replacement())
+        } else {
+            (d.editor_find_query_rect(), d.editor.find.query())
+        };
+        let offset = text_w(value, 1).saturating_add(8).min(r.w.0.saturating_sub(8));
+        (r.origin.x.0 + offset, r.origin.y.0, r.origin.y.0 + r.h.0)
+    } else {
+        let i = d.editor.cursor_line();
+        // 滚轮可让光标暂时离开视口。保留组合串，但不在别的行绘制或命中候选。
+        let row = i.checked_sub(usize::from(d.editor.scroll))?;
+        if row >= usize::from(d.editor_visible()) {
+            return None;
+        }
+        let off = (d.editor.cursor() as usize).saturating_sub(d.editor.line_bounds(i).0);
+        let x = d.editor_text_x().saturating_add(ed_visual_x(d.editor.line(i), off));
+        let y = d.editor_area_rect().origin.y.0 + ED_PAD_Y + row as u16 * ED_ROW_H;
+        (x, y, y.saturating_add(ED_ROW_H))
+    };
+    // 优先留在编辑栏内，避免长行或末行把候选框推到侧栏、终端上。
+    let island = d.editor_island_rect();
+    let bounds = if w <= island.w.0 && h <= island.h.0 {
+        island
+    } else {
+        d.content_rect(App::Editor)
+    };
+    let right = bounds.origin.x.0 + bounds.w.0;
+    let bottom = bounds.origin.y.0 + bounds.h.0;
+    let x = x.min(right.saturating_sub(w)).max(bounds.origin.x.0);
+    let y = if below <= bottom.saturating_sub(h) { below } else { top.saturating_sub(h) };
+    Some(rect(x, y.max(bounds.origin.y.0), w, h))
+}
+
+fn paint_editor_ime<T: PixelTarget>(d: &Desktop, t: &mut T) {
+    let Some(panel) = editor_ime_panel(d) else { return };
+    let (x, y) = (panel.origin.x.0, panel.origin.y.0);
+    let pal = edpal(d);
+    fill_rect(t, rect(x, y, panel.w.0, PREEDIT_H), pal.elev);
+    draw_text(t, x + aui_ime::BoxLayout::PAD, y + 4, d.ed_ime.composing(), pal.fg, 1);
+    let cands = d.ed_ime.candidates();
+    let Some(layout) = aui_ime::BoxLayout::compute(cands) else { return };
+    let colors = aui_ime::BoxColors { bg: pal.popup, sel: pal.tool_active, line: pal.border };
+    let y = y + PREEDIT_H;
+    aui_ime::draw_box(t, (x, y), cands, d.ed_ime.sel, colors);
+    for (i, word) in cands.iter().enumerate() {
+        let spot = layout.text_spot(i as u16, 16);
+        draw_text(t, x + spot.x, y + spot.y, word.as_str(), pal.fg, 1);
     }
 }
 
@@ -10283,7 +10321,7 @@ fn paint_todo_code_preview<T: PixelTarget>(d: &Desktop, t: &mut T, p: Rect, sel_
                     &mut toks,
                 );
             }
-            let _ = draw_code_span(t, line, text_x, y, edpal(d).accent, clip_right, 0);
+            draw_code_span(t, line, text_x, y, clip_right, |_| edpal(d).accent);
         } else {
             draw_code_line(
                 t,
@@ -16608,8 +16646,7 @@ fn paint_taskbar<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let (sw, _sh) = d.screen();
     let bar = d.taskbar_rect();
     let bh = bar.h.0;
-    // Win11 任务栏 Acrylic：先模糊壁纸，再盖中性深灰 + 细微颗粒与顶部分隔线。
-    blur_backdrop(t, bar, 0);
+    // 底图已经模糊过。中性深灰、颗粒、分隔线和前景每次照常绘制。
     blend_rect(t, bar, argb(0xE8, 0x1C_1C_1C));
     acrylic_noise(t, bar, 0);
     fill_rect(t, rect(0, bar.origin.y.0, sw, 1), argb(0x18, 0xFFFFFF));
@@ -16986,6 +17023,29 @@ fn paint_dock<T: PixelTarget>(d: &Desktop, t: &mut T) {
 // 启动器 / 控制中心 / 右键菜单
 // ---------------------------------------------------------------------------
 
+fn paint_launcher_tile<T: PixelTarget>(d: &Desktop, t: &mut T, i: usize) {
+    let tile = d.launcher_tile_rect(i);
+    let x = tile.origin.x.0;
+    let y = tile.origin.y.0;
+    let w = tile.w.0;
+    let h = tile.h.0;
+    if d.hover_is(tile) {
+        let bg = rect(x + 4, y + 3, w.saturating_sub(8), h.saturating_sub(6));
+        blend_round(t, bg, 4, C_FLUENT_HOVER);
+    }
+    // 图标首行与文字末行距磁贴上下边各 8px，同排标题下沿保持一致。
+    let (icon, icon_top) = icon_for_launcher(i);
+    let label = LAUNCHER_APPS[i];
+    let label_end = text_ink_bounds(label).map_or(16, |(_, bottom)| bottom + 1);
+    let pad = 8;
+    let size = 36;
+    let ix = x + w.saturating_sub(size) / 2;
+    let iy = (y + pad).saturating_sub(icon_top);
+    draw_icon(t, rect(ix + 1, iy + 1, size, size), icon, argb(0x55, 0x000000), false);
+    draw_icon(t, rect(ix, iy, size, size), icon, launcher_icon_color(i, d), false);
+    draw_text_center(t, x + w / 2, y + h.saturating_sub(pad + label_end), label, C_GLASS_INK, 1);
+}
+
 fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
     let dy = 1000u16.saturating_sub(d.overlay_progress(d.launcher_anim)) * 8 / 1000;
     let p = d.launcher_panel_rect();
@@ -17018,19 +17078,14 @@ fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
         );
         draw_icon(
             t,
-            rect(sr.origin.x.0 + 11, sr.origin.y.0 + 9, 16, 16),
+            centered_icon_rect(sr, sr.origin.x.0 + 11, 16, Icon::Search),
             Icon::Search,
             C_TX2,
             false,
         );
-        draw_text(
-            t,
-            sr.origin.x.0 + 34,
-            sr.origin.y.0 + 9,
-            "搜索应用、文件和设置…",
-            C_TX2,
-            1,
-        );
+        let prompt = "搜索应用、文件和设置…";
+        let ty = text_vcenter_y(sr.origin.y.0, sr.h.0, prompt);
+        draw_text(t, sr.origin.x.0 + 34, ty, prompt, C_TX2, 1);
         draw_text_semi(
             t,
             p.origin.x.0 + 18,
@@ -17039,60 +17094,8 @@ fn paint_launcher<T: PixelTarget>(d: &Desktop, t: &mut T) {
             argb(0xDD, T_GLASS_INK),
             1,
         );
-        let mut i = 0usize;
-        while i < LAUNCHER_TILES {
-            let tr = d.launcher_tile_rect(i);
-            let hov = d.hover_is(tr);
-            if hov {
-                blend_round(
-                    t,
-                    rect(
-                        tr.origin.x.0 + 8,
-                        tr.origin.y.0 + 4,
-                        tr.w.0.saturating_sub(16),
-                        61,
-                    ),
-                    4,
-                    C_FLUENT_HOVER,
-                );
-            }
-            let tw = tr.w.0;
-            // Win11 开始菜单磁贴：彩色图标直接放置在 Acrylic 面板上，无方形底块/描边。
-            let gs = 36u16;
-            let gr = rect(
-                tr.origin.x.0 + tw.saturating_sub(gs) / 2,
-                tr.origin.y.0 + 8,
-                gs,
-                gs,
-            );
-            draw_icon(
-                t,
-                rect(
-                    gr.origin.x.0.saturating_add(1),
-                    gr.origin.y.0.saturating_add(1),
-                    gs,
-                    gs,
-                ),
-                icon_for_launcher(i),
-                argb(0x55, 0x000000),
-                false,
-            );
-            draw_icon(
-                t,
-                gr,
-                icon_for_launcher(i),
-                launcher_icon_color(i, d),
-                false,
-            );
-            draw_text_center(
-                t,
-                tr.origin.x.0 + tw / 2,
-                tr.origin.y.0 + 51,
-                LAUNCHER_APPS[i],
-                C_GLASS_INK,
-                1,
-            );
-            i += 1;
+        for i in 0..LAUNCHER_TILES {
+            paint_launcher_tile(d, t, i);
         }
         // 底部分隔线 + 账户 + 电源
         let pr = d.launcher_power_rect();
@@ -18074,6 +18077,40 @@ fn draw_arrow_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
     }
 }
 
+/// 桌面目标混色后背景恒为不透明。独立光标平面要保留轮廓和白芯的合成 alpha。
+struct CursorTarget<'a>(&'a mut [u32; 4096]);
+
+impl PixelTarget for CursorTarget<'_> {
+    fn size(&self) -> (Px, Px) {
+        (Px(64), Px(64))
+    }
+
+    fn fill_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        if let Some((left, right)) = self.writable_span(y, x0, x1) {
+            let row = usize::from(y) * 64;
+            self.0[row + usize::from(left)..row + usize::from(right)].fill(argb);
+        }
+    }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        let Some((left, right)) = self.writable_span(y, x0, x1) else { return };
+        let format = aui_render::PixelFormat::StraightArgb8888;
+        let row = usize::from(y) * 64;
+        for dst in &mut self.0[row + usize::from(left)..row + usize::from(right)] {
+            *dst = if *dst == 0 {
+                argb
+            } else {
+                format.encode(aui_render::blend_over(format.decode(*dst), format.decode(argb)))
+            };
+        }
+    }
+}
+
+pub(super) fn render_cursor(shape: CursorKind, pixels: &mut [u32; 4096]) {
+    pixels.fill(0);
+    draw_cursor_shape(&mut CursorTarget(pixels), 16, 16, shape);
+}
+
 fn draw_cursor_shape<T: PixelTarget>(t: &mut T, x: u16, y: u16, shape: crate::CursorShape) {
     if shape == crate::CursorShape::Hand {
         draw_hand_cursor(t, x, y);
@@ -18138,6 +18175,56 @@ fn draw_cursor<T: PixelTarget>(t: &mut T, x: u16, y: u16) {
 mod tests {
     use super::*;
     use aui_render::MemoryTarget;
+
+    #[test]
+    fn ui_font_has_visible_app_titles_in_both_weights() {
+        for app in App::ALL {
+            let title = app.title();
+            for (index, ch) in title.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+                for weight in [FontWeight::Regular, FontWeight::SemiBold] {
+                    // 直接查表，不允许替代框遮住内置文案缺字。
+                    let visible = ui_glyph(ch, weight).is_some_and(|g| {
+                        g.advance() > 0
+                            && (0..16).any(|y| (0..g.width()).any(|x| g.alpha(y, x) > 0))
+                    });
+                    assert!(
+                        visible,
+                        "{app:?} {title:?} byte={index} {ch} U+{:04X} {weight:?}",
+                        ch as u32
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ui_font_unknown_boxes_match_editor_offsets_and_hit_testing() {
+        let mut desktop = Desktop::new(1280, 800);
+        let _ = desktop.open_app(App::Editor);
+        let x = desktop.editor_text_x();
+        let y = desktop.editor_area_rect().origin.y.0 + ED_PAD_Y;
+        for (s, advance) in [("\u{0378}", 8), ("\u{10ffff}", 14)] {
+            desktop.editor.load_text(s);
+            assert_eq!(ed_visual_w(s), advance);
+            assert_eq!(ed_visual_x(s, s.len()), advance);
+            assert_eq!(desktop.editor_pos_at(x + advance / 2 - 1, y), Some(0));
+            assert_eq!(desktop.editor_pos_at(x + advance / 2, y), Some(s.len()));
+            for weight in [FontWeight::Regular, FontWeight::SemiBold] {
+                for scale in [1, 2] {
+                    let mut pixels = [0; 32 * 32];
+                    let mut t = MemoryTarget::new(&mut pixels, 32, 32, 32);
+                    draw_text_weight(&mut t, 0, 0, s, C_WHITE, scale, weight);
+                    let end = advance * scale;
+                    assert_eq!(text_w_weight(s, scale, weight), end);
+                    assert!(pixels.iter().any(|&p| p != 0), "{s:?} {weight:?} {scale}x");
+                    for row in pixels.chunks_exact(32) {
+                        assert!(row[end as usize..].iter().all(|&p| p == 0));
+                    }
+                }
+            }
+        }
+        assert_eq!(text_ink_bounds(" \t\n\u{3000}"), None);
+    }
 
     #[test]
     fn fill_round_has_analytic_corner_aa_with_hard_negative() {

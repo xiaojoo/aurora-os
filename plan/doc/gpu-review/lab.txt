@@ -1,0 +1,9 @@
+lab.sha256: 14/14 OK
+lab image metadata: 424c323b3b8bd818577ff8a1200fe9cae6b44cbef477f09ee64feef59adc7b67
+virtio-vga KVM rc=33 usage=((0, 0), 0, 7) -> ((1, 5), 2068, 13) -> ((0, 0), 0, 7) firmware=0 flips=10000 rects=19999 pixels=3072000 OK
+virtio-gpu-pci KVM rc=33 usage=((0, 0), 0, 7) -> ((1, 5), 2068, 13) -> ((0, 0), 0, 7) firmware=569 flips=10000 rects=19999 pixels=3072000 OK
+lab.sha256: 14/14 OK
+lab image metadata: 424c323b3b8bd818577ff8a1200fe9cae6b44cbef477f09ee64feef59adc7b67
+virtio-vga TCG rc=33 usage=((0, 0), 0, 7) -> ((1, 5), 2068, 13) -> ((0, 0), 0, 7) firmware=0 flips=10000 rects=19999 pixels=3072000 OK
+virtio-gpu-pci TCG rc=33 usage=((0, 0), 0, 7) -> ((1, 5), 2068, 13) -> ((0, 0), 0, 7) firmware=569 flips=10000 rects=19999 pixels=3072000 OK
+same image 13d196be4dc634feef05e769d728a82fa6115753be25c885cedf6253df2442a4 on KVM and TCG

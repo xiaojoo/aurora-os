@@ -105,6 +105,17 @@ fn t_auicalc_container() -> bool {
 fn t_auicalc_executes() -> bool {
     use crate::ktests::common::AUICALC_ELF;
 
+    // ADR-758：普通 framebuffer 的 G8 在表面外验黑底。启动图案可能还在，
+    // 不能指望 D4 先清屏。只在启动用户任务之前准备，不能擦掉 PRESENT 的越界写。
+    #[cfg(all(feature = "framebuffer", not(any(feature = "ps2-kbd", feature = "virtio-gpu"))))]
+    if let Err(e) = crate::frame::Frame::output().and_then(|f| {
+        f.fill(0)?;
+        f.present_checked()
+    }) {
+        crate::log_fatal!("auicalc: G8 黑底准备失败 {:?}", e);
+        return false;
+    }
+
     let loaded = match crate::sched::user::load(AUICALC_ELF) {
         Ok(l) => l,
         Err(e) => {
@@ -271,7 +282,18 @@ fn t_auicalc_executes() -> bool {
             kx += 1;
         }
     }
-    crate::log_info!("auicalc: y2_red_kernel={}", k_ok);
+    let ready = || {
+        crate::log_info!("auicalc: y2_red_kernel={}", k_ok);
+    };
+    // Only this combination has an independent QMP witness for W14. Leave
+    // normal framebuffer and IRQ-driven input variants on their old path.
+    #[cfg(all(feature = "framebuffer", feature = "virtio-gpu", not(feature = "ps2-kbd")))]
+    {
+        let (released, _, _) = crate::ktests::display::capture_barrier(0x30, ready);
+        crate::log_info!("auicalc: W14 release={}", if released { "key" } else { "timeout" });
+    }
+    #[cfg(not(all(feature = "framebuffer", feature = "virtio-gpu", not(feature = "ps2-kbd"))))]
+    ready();
     if mapped_va > 0 {
         let mut seg = 0u64;
         while seg < 4 {
@@ -561,7 +583,7 @@ fn t_auicalc_executes() -> bool {
         crate::log_fatal!("auicalc: U1 表面创建失败 surface={}", surface);
     }
 
-    // ---- V3：U2 未 ACQUIRE 就 PRESENT ⇒ E_DENIED(-5)
+    // ---- V3：U2 未 ACQUIRE 就 PRESENT ⇒ E_DENIED(-4)
     // **ADR-479：判据写错了。**
     //
     // 内核 `AbiError`（`user.rs:455-475`）：
@@ -573,24 +595,11 @@ fn t_auicalc_executes() -> bool {
     // 实测 `early=-4` —— **内核是对的，是我的判据错了。**
     let v3 = present_early == -4;
     if !v3 {
-        crate::log_fatal!("auicalc: U2 未 ACQUIRE 的 PRESENT 应返 -5(E_DENIED)，实际={}", present_early);
+        crate::log_fatal!("auicalc: U2 未 ACQUIRE 的 PRESENT 应返 -4(E_DENIED)，实际={}", present_early);
     }
 
-    // ---- V4：U3 ACQUIRE 后 PRESENT 成功
-    // **ADR-479**：`present` 返回的是**真正写进去的字节数**（`submit::present_rects`）。
-    // 实测 `present=16384` = 64x64x4 —— **正好是一整张 64x64 XRGB 表面**。
-    // **ADR-480 实测结论：`present` 永远不返回。**
-    //
-    // 证据：程序写了 `prog=15`（**进入 PRESENT 之前**）就再也没往下走，
-    // 两亿次自旋后 `prog` 仍是 15。**这不是慢，是挂住。**
-    //
-    // 对照：内核自己的 `t_display_submit_live` D2 报 `present=true(搬16384B)` ——
-    // **同一条路径在内核上下文通，在 syscall 上下文挂**。
-    // 最可疑的点：`present_rects` 里 `Frame::init()` 取 `SCAN.lock()`。
-    //
-    // **本片不给它编一个看起来在测的假判据**：下一片先定位死锁，再把这条改回硬断言。
-    let v4 = acquire == 0 && present == 307200;
-    let _ = v4;
+    // V4: W14 presents exactly one 240×320 XRGB surface.
+    let v4 = acquire == 0 && present == 240 * 320 * 4;
 
     // ---- **ADR-480：W1–W3（映射与真填像素）**
     //
@@ -661,9 +670,11 @@ fn t_auicalc_executes() -> bool {
         crate::log_fatal!("auicalc: U3 ACQUIRE={} PRESENT={} —— 两者都应成功", acquire, present);
     }
 
+    let passed = v1 && v2 && v3 && v4 && w1 && w2 && w3 && w4 && w5 && w6 && w7
+        && w8 && w9 && w10 && w11 && w12 && w13 && w14 && w15 && w16 && w17;
     crate::log_info!(
         "auicalc: V1={} V2={} V3={} V4={} W1={} W2={} W3={} W4={} W5={} W6={} W7={} W8={} W9={} W10={} W11={} W12={} W13={} W14={} W15={} W16={} W17={} ⇒ {}",
-        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, v2 && v3 && w1 && w2 && w3 && w4 && w5 && w8 && w9 && w10 && w11 && w12 && w13 && w14 && w15 && w16 && w17 && w6 && w7
+        v1, v2, v3, v4, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, passed
     );
 
     // **ADR-487：表面已由程序自己在退出前销毁（89 号）。**
@@ -678,8 +689,7 @@ fn t_auicalc_executes() -> bool {
     // **ADR-722**：终止之后还要等回收（`drain_reap_for` 保证 `owned` 真的归零，
     // 否则容器的 VA 保留留给下一个 `load`）。
     let retired = retire_task(t);
-    // **V1/V4 不计入本片返回值**：V1 依赖 present 返回，而它挂住了。
-    v2 && v3 && w1 && w2 && w3 && w8 && w9 && w10 && w11 && w12 && w13 && w14 && retired
+    passed && retired
 }
 ktest!(KT_AUICALC, t_auicalc_container);
 

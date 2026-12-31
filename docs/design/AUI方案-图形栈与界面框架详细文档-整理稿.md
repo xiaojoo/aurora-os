@@ -65,10 +65,10 @@
 | 能力 | 今天有什么 | 出处 |
 |---|---|---|
 | 帧缓冲映射 | memmap 的 Framebuffer 物理段走 hw::MmioRegion：PAT5=WC 就绪时 `PageFlags::MMIO_WC`（写合并，用于线性显存），未就绪退回 `PageFlags::DEVICE`（PCD/UC-）；均不缓存/不可执行/不给用户态（ADR-769） | display/frame.rs:5-7 |
-| 双缓冲 | enable_double_buffer() + present();行级脏标记只搬改过的行 | frame.rs:115/128 |
-| 像素写入 | put / put_raw / put_mix(alpha 15级) / put_alpha(alpha 8位) / fill / get | frame.rs（**678 行**，18 个 pub fn；实测 2026-12-22） |
-| 文本控制台 | Term:字符网格8×19、标题栏、标签页、菜单、设置面板、指针、WinRect/hit_test/win_hit、默认单窗全局标签条、右键选中 tab 才分屏的可嵌套 LayoutTree（左右与上下可同时存在，split_leaf/remove_pane/layout_rects，ADR-775）、可自由拖动分隔线调整窗格比例（SplitHandle/divider_at/drag_node/paint_split_highlight，千分比 ratio 按子树最小尺寸夹紧，ADR-776）、每窗格多 tab 等宽条（pane_strip_geom/pane_tab_hit）、tab 右键分屏菜单（ctx_menu_rect/ctx_menu_hit）与右键空白标签栏/输出会话区会话弹框（pane_menu_spot/open_pop，ADR-777）、去掉单窗与窗格 `+` 与 `∨` 控件并新增标签溢出横向滚动（bar_scroll_geom/pane_strip_geom_off/pane_scroll_geom/ScrollBar，ADR-778/779）、终端正文铺满整屏并新增竖向滚动条回看（VScrollBar/vscroll_bar_geom/vscroll_off_from_thumb/redraw_window_off/redraw_pane_off，ADR-779）、正文竖向滚动条加宽为 8px 且右侧预留同宽槽位、命中区向左放宽到底（vscroll_hit_x/VSCROLL_W=8/clear_vscroll_gutter）并恢复单窗与分屏窗格 `+` 新建按钮且保持无 `∨`（BAR_PLUS_W/PANE_PLUS_W/BarLayout::plus_col/pane_plus_hit/paint_pane_plus_off，ADR-780）、鼠标滚轮回看正文（wheel_off_step 每格 3 行、饱和夹紧，配合 input/mouse.rs 的 IntelliMouse 4 字节包切换与 WHEEL_DELTA 队列 take_wheel/has_wheel/inject_wheel，ADR-781；ADR-782 方向翻转为正=回最新 off 减/负=回看 off 增、滑块四角 r=4 小圆角、滚动条左移到 x=1263..1270 使指针尖可停在条上、正文 157 列）、旧扁平工具（tile_rects/tile_at/redraw_pane，ADR-770；paint_pane_tab_item/paint_pane_ctrl_geom/paint_tile_dividers，ADR-773/774 修订）、正文选区（左键拖动/双击整行/三击全选，Sel/sel_normalize/sel_row_span/sel_line/sel_all、半透明蓝叠加 paint_sel、内容变化/滚动/切 tab 自动作废）与内核剪贴板（4 KiB 静态环 clip_clear/clip_len/clip_byte/clip_push/clip_line_span、按视口行口径 body_view_line 与选区复制 clip_copy_view、kbd 快捷键旁路 set_shortcut_capture/shortcut_claims/take_shortcut、正文右键菜单追加复制 Ctrl+C/粘贴 Ctrl+V/剪切 Ctrl+X，ADR-786；ADR-787 回滚视图 body_off>0 也可选可画可按同一 off 复制、滚动翻页保留选区（滚轮/拖条不 drop_sel）、开菜单不再拉回底部、选区按正文内容行数 body_content_rows 夹紧不再选中底部未输出的黑屏行；ADR-788 选区改为内容锚定：sel_doc 文档行坐标、视口投影 project_sel、滚出视口不画、滚动时高亮随内容平移、复制按文档行 clip_copy_doc 取原选区文字，配套 body_total_lines/body_view_first_doc/body_view_doc_line/body_doc_line） | display/fbcon.rs（**5 115 行**，138 个 pub fn；2026-12-21 ADR-788 实测）(pub fn,0处unsafe) |
-| 图形设备层 | ModeInfo、GpuKind::from_ids、Bochs/QEMU 寄存器常量 | display/gpu.rs(336行,ADR-239/ADR-904) |
+| 双缓冲 | `enable_double_buffer()` 开启双缓冲，`present_checked()` 按脏矩形提交，失败保留待提交区域 | frame.rs:188/212 |
+| 像素写入 | put / put_raw / put_mix(alpha 15级) / put_alpha(alpha 8位) / fill / get | frame.rs（**599 行**，22 个 pub fn，2026-12-31 源码计数） |
+| 文本控制台 | Term:字符网格8×19、标题栏、标签页、菜单、设置面板、指针、WinRect/hit_test/win_hit、默认单窗全局标签条、右键选中 tab 才分屏的可嵌套 LayoutTree（左右与上下可同时存在，split_leaf/remove_pane/layout_rects，ADR-775）、可自由拖动分隔线调整窗格比例（SplitHandle/divider_at/drag_node/paint_split_highlight，千分比 ratio 按子树最小尺寸夹紧，ADR-776）、每窗格多 tab 等宽条（pane_strip_geom/pane_tab_hit）、tab 右键分屏菜单（ctx_menu_rect/ctx_menu_hit）与右键空白标签栏/输出会话区会话弹框（pane_menu_spot/open_pop，ADR-777）、去掉单窗与窗格 `+` 与 `∨` 控件并新增标签溢出横向滚动（bar_scroll_geom/pane_strip_geom_off/pane_scroll_geom/ScrollBar，ADR-778/779）、终端正文铺满整屏并新增竖向滚动条回看（VScrollBar/vscroll_bar_geom/vscroll_off_from_thumb/redraw_window_off/redraw_pane_off，ADR-779）、正文竖向滚动条加宽为 8px 且右侧预留同宽槽位、命中区向左放宽到底（vscroll_hit_x/VSCROLL_W=8/clear_vscroll_gutter）并恢复单窗与分屏窗格 `+` 新建按钮且保持无 `∨`（BAR_PLUS_W/PANE_PLUS_W/BarLayout::plus_col/pane_plus_hit/paint_pane_plus_off，ADR-780）、鼠标滚轮回看正文（wheel_off_step 每格 3 行、饱和夹紧，配合 input/mouse.rs 的 IntelliMouse 4 字节包切换与 WHEEL_DELTA 队列 take_wheel/has_wheel/inject_wheel，ADR-781；ADR-782 方向翻转为正=回最新 off 减/负=回看 off 增、滑块四角 r=4 小圆角、滚动条左移到 x=1263..1270 使指针尖可停在条上、正文 157 列）、旧扁平工具（tile_rects/tile_at/redraw_pane，ADR-770；paint_pane_tab_item/paint_pane_ctrl_geom/paint_tile_dividers，ADR-773/774 修订）、正文选区（左键拖动/双击整行/三击全选，Sel/sel_normalize/sel_row_span/sel_line/sel_all、半透明蓝叠加 paint_sel、内容变化/滚动/切 tab 自动作废）与内核剪贴板（4 KiB 静态环 clip_clear/clip_len/clip_byte/clip_push/clip_line_span、按视口行口径 body_view_line 与选区复制 clip_copy_view、kbd 快捷键旁路 set_shortcut_capture/shortcut_claims/take_shortcut、正文右键菜单追加复制 Ctrl+C/粘贴 Ctrl+V/剪切 Ctrl+X，ADR-786；ADR-787 回滚视图 body_off>0 也可选可画可按同一 off 复制、滚动翻页保留选区（滚轮/拖条不 drop_sel）、开菜单不再拉回底部、选区按正文内容行数 body_content_rows 夹紧不再选中底部未输出的黑屏行；ADR-788 选区改为内容锚定：sel_doc 文档行坐标、视口投影 project_sel、滚出视口不画、滚动时高亮随内容平移、复制按文档行 clip_copy_doc 取原选区文字，配套 body_total_lines/body_view_first_doc/body_view_doc_line/body_doc_line） | display/fbcon.rs（**5 128 行**，138 个 pub fn，0 处 unsafe，2026-12-31 源码计数） |
+| 图形设备层 | ModeInfo、GpuKind::from_ids、Bochs/QEMU 寄存器常量 | display/gpu.rs(270行,ADR-239) |
 | 键盘 | PS/2 i8042 + IRQ1,字符环;set_ui_capture / take_ui_key | input/kbd.rs |
 | 鼠标 | PS/2 第二口 + IRQ12,3字节包;pos/buttons/take_click/take_moved;无滚轮、无 IntelliMouse 扩展包 | input/mouse.rs |
 | **已实现的显示号** | **44 SYS_FB_TEXT、45 SYS_FB_CLEAR** | user.rs:5487/5489 |
@@ -139,7 +139,7 @@ desktop.rs 32 个、editor.rs 12、lunar.rs 12、calc.rs 10、files.rs 10 ——
 ### 1.6 现状盘点的两条纪律教训
 
 - "文档里的未做会过期":docs/hardware/display/Framebuffer设计.md §2.2 写"显示域今天不在链里",而 ADR-170 早已落地:tools/aurora.py:3708 有 qmp_screendump,判定表 :12510 有"帧缓冲图案与显存对账"这一行。引用任何"未做"之前必须 grep 一遍。
-- "行数口径要写清":fbcon.rs 是 **5 115 行**（wc -l，实测 2026-12-21 ADR-788 后；原 11 186 行）,早期版本写 5087(那是 split("\n") 的口径);gpu.rs 是 336（ADR-904 后 wc -l，早期版本写 270/269）。差 1 行不影响结论,但与"每个数写清来路"的纪律不符。
+- 按 `check_doc_counts` 的 `splitlines()` 口径，fbcon.rs 是 **5 128 行**，gpu.rs 是 270 行。frame.rs 末行没有换行符，`wc -l` 只数到 598 个换行符，实际有 599 行。
 
 ---
 
@@ -285,7 +285,7 @@ G0.5–G0.7 是硬前置。T0–T4(可选安装/启动目标)不依赖图形栈,
 
 | 层面 | 状态 | 证据 |
 |---|---|---|
-| `aui-compositor` 本体 | ✅ 53 个宿主测试 | `crates/aui-compositor` |
+| `aui-compositor` 本体 | 62 个宿主测试（按 `#[test]` 计数） | `crates/aui-compositor` |
 | **装进用户程序** | ✅ **实测** | `auicalc.elf` 含 `aui_compositor` / `Compositor` / `add_window` / `damage` 符号 |
 | **在内核里跑完** | ✅ **`done=1`** | ADR-654（根因是栈溢出，改静态量后 `served` 回到 2014）|
 | **合成结果对** | ✅ **W1–W17 十七条内核判据全绿** | 见下表 |
@@ -330,7 +330,7 @@ G0.5–G0.7 是硬前置。T0–T4(可选安装/启动目标)不依赖图形栈,
 |---|---|---|
 | ① 单线程不阻塞 | ✅ **已实现** | W15：`tick()` 不做任何等待 |
 | ② 输入优先 | ✅ **已实现** | W15/W16：`Loop::tick`（ADR-676）；kbd 档 inputs=3/deferred=1 |
-| ③ 脏区驱动 | ✅ **已实现** | `composite()` 第 597 行 `if self.damage_n == 0 { return st; }`；W8–W13 靠它；`aui-app` 也有脏区驱动（ADR-467，11 个测试）|
+| ③ 脏区驱动 | ✅ **已实现** | `composite()` 在等待重试或没有脏区时直接返回，见 `aui-compositor/src/lib.rs:654` 与 W8–W13。`aui-app` 也有脏区驱动（ADR-467，14 个测试，按 `#[test]` 计数）|
 | ④ 不依赖立刻唤醒 | ✅ **已实现** | `tick()` 由调用方驱动 |
 | **帧时钟（VSync 节拍）** | ❌ **未实现** | 无 `deadline` 参数，无 VSync 基础设施 |
 
@@ -1016,8 +1016,8 @@ assert_eq!(f.written as u64, ct.pixels());   // 自报的 == 实测的
 
 **核对为正确、不需要改的**:MAX_VMO_PAGES=16、MAX_VMOS=16、MAX_LAZY_PAGES=64、
 MAX_AS_MAP_PAGES=16、MAX_SVCS=4(`supervise.rs:11`)、MAX_STARTUP_HANDLES=16 与
-MAX_STARTUP_TRANSFERS=13(`user.rs:330/332`)、fbcon.rs **5 115 行** / 138 个 `pub fn`（实测 2026-12-21 ADR-788 后；原 11 186 行） /
-零 `unsafe`(全文唯一 `unsafe` 字样在第 20 行注释里)、gpu.rs 336 行、mm.rs 4 116 行、
+MAX_STARTUP_TRANSFERS=13(`user.rs:330/332`)、fbcon.rs **5 128 行** / 138 个 `pub fn`（2026-12-31 复核，2026-12-21 ADR-788 后为 5 115 行，原 11 186 行） /
+零 `unsafe`（仅注释提及）、gpu.rs 270 行（2026-12-30 复核，原 269 行）、mm.rs 4 116 行、
 host-ui/src/main.rs 1 196 行、photos.rs 188 行、12 个纯逻辑模块合计 5 382 行、theme.slint 56 行、
 components 35 个 / 2 026 行、apps 17 个 / 4 671 行、apps/settings 23 个 / 3 380 行、
 desktop.rs 32 个测试、lunar.rs 12 个测试、`freeze_band` 在 fbcon.rs:见注 且全文件只有一处

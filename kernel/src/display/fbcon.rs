@@ -75,6 +75,15 @@ fn glyph16_row(b: &[u8], idx: usize, r: usize) -> u64 {
 /// `check-glyph-assets` 核对它与同名 `.hex` 逐字节一致。
 /// 行内 4 bit alpha 位序与旧表相同：第 c 个像素在 bit `28 - 4*c`。
 static FONT_UI_BIN: &[u8; 95 * 16 * 4] = include_bytes!("../../assets/font8x16_ui.bin");
+
+/// 双窗交互档只借字形，显示权仍由合成端持有。
+#[cfg(feature = "aui-pair-input")]
+pub(crate) fn ascii_row(ch: u8, row: usize) -> u32 {
+    if !(b' '..=b'~').contains(&ch) || row >= 16 {
+        return 0;
+    }
+    glyph8_row(FONT_UI_BIN, usize::from(ch - b' '), row)
+}
 const WIDE_UI_CP: [u32; 3777] = [
     0x00A7, 0x00B1, 0x00D7, 0x00F7, 0x2014, 0x2192, 0x21D2, 0x2212, 0x2227, 0x2248,
     0x2265, 0x2461, 0x25A0, 0x25B2, 0x25BC, 0x25C6, 0x2605, 0x2610, 0x2611, 0x2713,
@@ -3360,6 +3369,10 @@ impl Term {
     /// **整块清**而不是逐格清：逐格要 `cols * rows` 次落笔，而 `clear_rect` 一次
     /// 覆盖同样的像素（与面板收起的做法同一条）。
     pub fn clear_viewport(&self, f: &Frame) -> bool {
+        // 和 puts/put_char 一样，用户态文本不得覆盖已被 ACQUIRE 的图形表面。
+        if crate::display::submit::gfx_owns_display() {
+            return false;
+        }
         // 同 `puts`：不查冻结（显示 API 不是测试图案的一部分）。
         self.clear_rect(f, 0, 0, self.cols * CELL_W, self.rows * CELL_H);
         true

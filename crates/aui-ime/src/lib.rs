@@ -152,6 +152,20 @@ impl Ime {
         true
     }
 
+    /// 交给当前焦点控件一次，只有控件接收后才清除预编辑。
+    /// 没有候选或控件拒绝时保留组合串和选择，供修改、重试或取消。
+    /// 此路径直接消费，不读写旧 `commit` 的累计缓冲。
+    pub fn commit_with(&mut self, accept: impl FnOnce(&str) -> bool) -> bool {
+        let Some(candidate) = self.candidates().get(self.sel as usize) else {
+            return false;
+        };
+        if !accept(candidate.as_str()) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
     /// **确认当前选中的候选**，上屏并回到 `Idle`。
     pub fn commit(&mut self) -> bool {
         if self.cand_len == 0 || self.sel >= self.cand_len {
@@ -438,10 +452,9 @@ pub fn draw_box<T: aui_core::PixelTarget>(
         return 0;
     }
     // ① 整体框底
-    let mut y = oy;
-    while y < oy.saturating_add(layout.h) {
+    let bottom = oy.saturating_add(layout.h).min(th);
+    for y in oy..bottom {
         target.fill_span(y, ox, ox.saturating_add(layout.w).min(tw), colors.bg);
-        y += 1;
     }
     // ② 逐格：选中格填 sel，并在右侧画竖线
     let mut drawn = 0u16;
@@ -449,20 +462,19 @@ pub fn draw_box<T: aui_core::PixelTarget>(
     while i < cands.len() as u16 {
         let (cx, _) = layout.cell_origin(i);
         let x0 = ox.saturating_add(cx);
+        if x0 >= tw {
+            break;
+        }
         if i == sel as u16 {
-            let mut yy = oy;
-            while yy < oy.saturating_add(layout.h) {
+            for yy in oy..bottom {
                 target.fill_span(yy, x0, x0.saturating_add(layout.cell_w).min(tw), colors.sel);
-                yy += 1;
             }
         }
         // 右侧分隔线（最后一格不画）
-        if i + 1 < cands.len() as u16 {
-            let xr = x0.saturating_add(layout.cell_w).saturating_sub(1);
-            let mut yy = oy;
-            while yy < oy.saturating_add(layout.h) {
+        if i + 1 < cands.len() as u16 && layout.cell_w <= tw - x0 {
+            let xr = x0 + layout.cell_w - 1;
+            for yy in oy..bottom {
                 target.fill_span(yy, xr, xr.saturating_add(1), colors.line);
-                yy += 1;
             }
         }
         drawn += 1;
@@ -499,6 +511,45 @@ mod tests {
         assert!(!m.push_letter(b'1'));
         assert!(!m.push_letter(b' '));
         assert_eq!(m.state, State::Idle);
+    }
+
+    #[test]
+    fn confirmed_commits_do_not_fill_the_legacy_buffer_or_repeat() {
+        let mut ime = Ime::new();
+        let mut text = String::new();
+        for _ in 0..100 {
+            for ch in b"shi" {
+                assert!(ime.push_letter(*ch));
+            }
+            assert!(ime.commit_with(|s| {
+                text.push_str(s);
+                true
+            }));
+            assert_eq!(ime.state, State::Idle);
+            assert_eq!(ime.committed(), "");
+            assert!(!ime.commit_with(|_| panic!("duplicate commit")));
+        }
+        assert_eq!(text, "是".repeat(100));
+    }
+
+    #[test]
+    fn declined_commit_keeps_candidate_until_retry_or_cancel() {
+        let mut ime = Ime::new();
+        for ch in b"shi" {
+            assert!(ime.push_letter(*ch));
+        }
+        assert!(ime.next_candidate());
+        assert!(!ime.commit_with(|s| {
+            assert_eq!(s, "时");
+            false
+        }));
+        assert_eq!(ime.composing(), "shi");
+        assert_eq!(ime.sel, 1);
+        assert!(ime.commit_with(|s| s == "时"));
+        assert!(ime.push_letter(b'x'));
+        assert!(!ime.commit_with(|_| panic!("unknown candidate")));
+        assert!(ime.cancel());
+        assert!(!ime.commit_with(|_| panic!("cancelled candidate")));
     }
 
     #[test]
@@ -648,7 +699,8 @@ mod tests {
         let mut t = T { w: 100, h: 100, bad: 0 };
         let c = [Candidate::new("你").unwrap()];
         // 起点贴近右边 ⇒ 宽度会超出屏幕，必须被饱和夹住
-        let _ = draw_box(&mut t, (90, 10), &c, 0, BoxColors::DEFAULT);
+        let n = draw_box(&mut t, (90, 90), &[c[0]; 3], 0, BoxColors::DEFAULT);
         assert_eq!(t.bad, 0, "贴边也不能越界");
+        assert_eq!(n, 1, "只计入至少露出一个像素的格子");
     }
 }

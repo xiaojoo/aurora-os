@@ -19,18 +19,18 @@
       "tcp_sack"
     ]
   },
-  "generated_at": "2026-12-29T09:46:30.745952+00:00",
+  "generated_at": "2026-12-31T09:56:16.865690+00:00",
   "host_tests": {
     "by_crate": {
-      "aui-app": 11,
+      "aui-app": 14,
       "aui-calc": 63,
       "aui-calendar": 28,
-      "aui-compositor": 53,
-      "aui-core": 112,
-      "aui-desktop": 239,
-      "aui-editor": 36,
-      "aui-host": 26,
-      "aui-ime": 13,
+      "aui-compositor": 62,
+      "aui-core": 114,
+      "aui-desktop": 290,
+      "aui-editor": 60,
+      "aui-host": 49,
+      "aui-ime": 15,
       "aui-input": 44,
       "aui-music": 37,
       "aui-qalc": 30,
@@ -38,8 +38,8 @@
       "aui-security": 22,
       "aui-shell": 32,
       "aui-store": 22,
-      "aui-text": 68,
-      "aui-widgets": 94,
+      "aui-text": 70,
+      "aui-widgets": 97,
       "aurora-shell-core": 30,
       "aurora-user-runtime": 22,
       "aurorafs-mkfs": 8,
@@ -63,10 +63,10 @@
       "host-svc-unit": 49,
       "host-tcp": 133
     },
-    "count": 1809,
+    "count": 1928,
     "ignored": 0,
     "minimum": 300,
-    "names_sha256": "31be25f7312c41672c66a27e07773a0c78887fb1eb4d2ba25a577198be8e90b6"
+    "names_sha256": "b7a004105ac1a007d169e33384486a6e279972a45416a19e63e03025dfb567a4"
   },
   "miri": {
     "nightly": "nightly",
@@ -114,7 +114,7 @@
     ]
   },
   "schema_version": 1,
-  "source_commit": "a76e62c327596c0a5c90fac8451e3230199c7d4f",
+  "source_commit": "ecee4d84d3e2ee825898037ee9712b59fea37b51",
   "toolchain": {
     "cargo": "1.99.1"
   },

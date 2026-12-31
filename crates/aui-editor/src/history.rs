@@ -2,7 +2,7 @@
 //!
 //! 对应 openidea 编辑器（CodeMirror `history` + IDEA `UndoRedo`）的逆操作记录：
 //! 每次替换记录 `pos + 被删字节 + 插入字节`，逆操作就是把两者换回来。
-//! 历史以固定环形栈 + 固定字节池保存（零堆）；字节池满时清空历史（不膨胀内存）。
+//! 固定容量栈与字节池（零堆）。提交前为整个操作留足空间，只按完整撤销组淘汰旧记录。
 
 use crate::selection::Selection;
 
@@ -42,9 +42,9 @@ pub(crate) struct History {
     pub cursor: u8,
     pub arena: [u8; HIST_ARENA],
     pub arena_used: u16,
-    next_group: u16,
     active_group: u16,
-    /// 修订号：任何内容变化 +1（撤销/重做回退到记录的旧值），用于未保存标记。
+    /// 当前文档已分配的最大修订号。撤销和重做只改变 rev，不回退此计数。
+    last_rev: u32,
     pub rev: u32,
     pub saved_rev: u32,
 }
@@ -69,25 +69,20 @@ impl History {
             cursor: 0,
             arena: [0u8; HIST_ARENA],
             arena_used: 0,
-            next_group: 1,
             active_group: 0,
+            last_rev: 0,
             rev: 0,
             saved_rev: 0,
         }
     }
 
-    /// 清空可撤销/可重做记录与字节池（修订号不动：已修改状态仍由 `rev` 判定）。
-    pub fn clear(&mut self) {
+    /// 原地重置为新建状态，避免构造大临时值。
+    pub fn reset(&mut self) {
         self.len = 0;
         self.cursor = 0;
         self.arena_used = 0;
         self.active_group = 0;
-    }
-
-    /// 原地重置为新建状态（避免在启动路径上构造 6 KiB 的 `History` 临时值）。
-    pub fn reset(&mut self) {
-        self.clear();
-        self.next_group = 1;
+        self.last_rev = 0;
         self.rev = 0;
         self.saved_rev = 0;
     }
@@ -110,12 +105,58 @@ impl History {
         self.cursor < self.len
     }
 
-    /// 开始一个撤销组（组内多次编辑一次撤销）。
-    pub fn begin_group(&mut self) {
-        if self.active_group == 0 {
-            self.active_group = self.next_group;
-            self.next_group = self.next_group.wrapping_add(1).max(1);
+    /// 整个操作必须可记录。检查失败时连重做分支也不能丢弃。
+    pub fn fits(&self, count: usize, bytes: usize) -> bool {
+        count <= UNDO_CAP && bytes <= HIST_ARENA && self.last_rev.checked_add(count as u32).is_some()
+    }
+
+    /// 只在所有预检通过后调用。有效记录在字节池里始终连续。
+    fn reserve(&mut self, count: usize, bytes: usize) {
+        debug_assert!(self.fits(count, bytes));
+        let end = self.cursor as usize;
+        if self.can_redo() {
+            self.arena_used = self.entries[end].removed_off;
+            self.len = self.cursor;
         }
+        let used = self.arena_used as usize;
+        if end + count <= UNDO_CAP && used + bytes <= HIST_ARENA {
+            return;
+        }
+        // 条数满时仍至少释放四分之一。跳过同一组的全部记录，避免只撤销后半组。
+        let min_drop = if end + count > UNDO_CAP { end / 4 } else { 0 };
+        let mut drop = 0;
+        while drop < end {
+            let entry = self.entries[drop];
+            if drop >= min_drop && end - drop + count <= UNDO_CAP
+                && used - entry.removed_off as usize + bytes <= HIST_ARENA
+            {
+                break;
+            }
+            drop += 1;
+            while entry.group != 0 && drop < end && self.entries[drop].group == entry.group {
+                drop += 1;
+            }
+        }
+        let offset = if drop == end { used } else { self.entries[drop].removed_off as usize };
+        self.arena.copy_within(offset..used, 0);
+        self.entries.copy_within(drop..end, 0);
+        self.len = (end - drop) as u8;
+        self.cursor = self.len;
+        self.arena_used = (used - offset) as u16;
+        for e in &mut self.entries[..self.len as usize] {
+            e.removed_off -= offset as u16;
+            e.inserted_off -= offset as u16;
+        }
+    }
+
+    pub fn begin_group(&mut self, count: usize, bytes: usize) {
+        self.reserve(count, bytes);
+        // 只有相邻记录会比较组号，和上一组不同即可，不依赖可回绕的全局序号。
+        self.active_group = if self.len > 0 && self.entries[self.len as usize - 1].group == 1 {
+            2
+        } else {
+            1
+        };
     }
 
     /// 结束撤销组。
@@ -123,13 +164,8 @@ impl History {
         self.active_group = 0;
     }
 
-    fn entry_group(&self) -> u16 {
-        self.active_group
-    }
-
     /// 尝试把当前单字符输入并入上一条输入记录；成功时返回 `true`（调用方不再压新记录）。
-    #[allow(clippy::too_many_arguments)]
-    pub fn coalesce_insert(
+    fn coalesce_insert(
         &mut self,
         at: usize,
         byte: u8,
@@ -172,8 +208,7 @@ impl History {
         true
     }
 
-    /// 追加一条记录。字节池不够时先清空历史再试；仍不够（单次编辑过大）返回 `false`。
-    #[allow(clippy::too_many_arguments)]
+    /// 仅在 fits 通过后提交。组合命令在第一条之前已经预留了整组的空间。
     pub fn record(
         &mut self,
         pos: usize,
@@ -181,48 +216,19 @@ impl History {
         inserted: &[u8],
         sel_before: Selection,
         sel_after: Selection,
-        rev_before: u32,
-        rev_after: u32,
         kind: u8,
-    ) -> bool {
-        let need = removed.len() + inserted.len();
-        if need > HIST_ARENA {
-            // 单条记录超过字节池：不记历史，编辑照常生效。
-            return false;
+    ) {
+        let rev_before = self.rev;
+        let rev_after = self.last_rev + 1;
+        if kind == KIND_INSERT && removed.is_empty() && inserted.len() == 1
+            && self.coalesce_insert(pos, inserted[0], sel_before, sel_after, rev_after)
+        {
+            self.last_rev = rev_after;
+            self.rev = rev_after;
+            return;
         }
-        if self.cursor < self.len {
-            self.len = self.cursor;
-        }
-        // 条数满：丢掉最旧的四分之一并就地压缩字节池（保持剩余记录可撤销）。
-        if self.len as usize >= UNDO_CAP {
-            let drop = (self.len as usize / 4).max(1);
-            let keep = self.len as usize - drop;
-            let mut write = 0usize;
-            for i in 0..keep {
-                let old = self.entries[drop + i];
-                let ro = old.removed_off as usize;
-                let rl = old.removed_len as usize;
-                let io = old.inserted_off as usize;
-                let il = old.inserted_len as usize;
-                let mut e = old;
-                e.removed_off = write as u16;
-                if rl > 0 {
-                    self.arena.copy_within(ro..ro + rl, write);
-                }
-                write += rl;
-                e.inserted_off = write as u16;
-                if il > 0 {
-                    self.arena.copy_within(io..io + il, write);
-                }
-                write += il;
-                self.entries[i] = e;
-            }
-            self.arena_used = write as u16;
-            self.len = keep as u8;
-            self.cursor = self.len;
-        }
-        if self.arena_used as usize + need > HIST_ARENA {
-            self.clear();
+        if self.active_group == 0 {
+            self.reserve(1, removed.len() + inserted.len());
         }
         let removed_off = self.arena_used;
         self.arena[removed_off as usize..removed_off as usize + removed.len()]
@@ -232,7 +238,6 @@ impl History {
         self.arena[inserted_off as usize..inserted_off as usize + inserted.len()]
             .copy_from_slice(inserted);
         self.arena_used += inserted.len() as u16;
-        let group = self.entry_group();
         self.entries[self.len as usize] = HistEntry {
             pos: pos as u16,
             removed_off,
@@ -243,12 +248,13 @@ impl History {
             sel_after,
             rev_before,
             rev_after,
-            group,
+            group: self.active_group,
             kind,
         };
         self.len += 1;
         self.cursor = self.len;
-        true
+        self.last_rev = rev_after;
+        self.rev = rev_after;
     }
 
     /// 弹出一条撤销记录（`cursor` 前移）。

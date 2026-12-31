@@ -56,6 +56,7 @@ dependencies = [
  "aui-calendar",
  "aui-core",
  "aui-editor",
+ "aui-ime",
  "aui-music",
  "aui-qalc",
  "aui-render",
@@ -77,9 +78,11 @@ dependencies = [
  "aui-calc",
  "aui-compositor",
  "aui-core",
+ "aui-desktop",
  "aui-input",
  "aui-render",
  "aui-shell",
+ "aui-widgets",
 ]
 
 [[package]]
@@ -163,8 +166,10 @@ version = "0.0.0"
 name = "aurora-kernel"
 version = "0.0.0"
 dependencies = [
+ "aui-compositor",
  "aui-core",
  "aui-desktop",
+ "aui-input",
  "aurora-capture",
  "aurorafs-mkfs",
  "aurorafs-pkg",

@@ -1,0 +1,4 @@
+run-003/004  189/189 x 2  PASS(33)  8015d33c49be55148401077bff37689843cbcbef6517f12ea365c661a74ee29a
+connection  188/189  FAIL(35)  b2b517add21d88a0a391ccc3b80e9b63326c3dd74f9c9840b8eba61cd8c26349  t_surface_map  旧连接释放新缓冲
+sequence  188/189  FAIL(35)  7dbb0d8a6b03e6708ed8435484cc5bb8f2cfb791cd77c759f5af904c614b2af0  t_surface_map  旧序号释放新缓冲
+current  188/189  FAIL(35)  5290d1864e86a2a6ad997b7846f20f157cd92f6f5288e96c49a2f74dda4ca777  t_surface_map  释放当前帧

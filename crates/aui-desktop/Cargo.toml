@@ -23,6 +23,7 @@ aui-text = { path = "../aui-text" }
 aui-widgets = { path = "../aui-widgets" }
 aui-shell = { path = "../aui-shell" }
 aui-editor = { path = "../aui-editor" }
+aui-ime = { path = "../aui-ime" }
 aui-store = { path = "../aui-store", optional = true }
 aui-calendar = { path = "../aui-calendar", optional = true }
 aui-qalc = { path = "../aui-qalc", optional = true }

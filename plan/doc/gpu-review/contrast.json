@@ -1,0 +1,1933 @@
+[
+  {
+    "arm": "baseline",
+    "board": "virtio-vga",
+    "reuse": false,
+    "quiet": false,
+    "elf": "a2a47f429326fb456c37d0732695b2bd7392048eb74895abe6f8730d1571b10d",
+    "moves": 1220,
+    "dma": {
+      "commands": 8248,
+      "root_reads": 7638,
+      "rw_reads": 558,
+      "history_writes": 52,
+      "ticks": 134,
+      "before_final_flush": {
+        "1037": 60
+      },
+      "tail": {
+        "read_requests": 0,
+        "complete_lines": 0,
+        "partial_line": false
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1260,
+      "hover_changes": 996,
+      "guest_seconds": 137.017922,
+      "fps": 7.298,
+      "intervals": {
+        "count": 1000,
+        "total_us": 137017922,
+        "mean_us": 137017.92,
+        "min_us": 44800,
+        "max_us": 3358758,
+        "p50_us": 50607,
+        "p95_us": 632798,
+        "p99_us": 758708
+      },
+      "slowest": {
+        "frame": 793,
+        "us": 3358758,
+        "reads": 120,
+        "writes": 0
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 558,
+          "write": 52
+        },
+        "5": {
+          "read": 7638
+        }
+      },
+      "ahci_batches": {
+        "60r0w": 103,
+        "66r2w": 25,
+        "126r2w": 1,
+        "120r0w": 2
+      },
+      "stable": {
+        "free_pages": 81418,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 131,
+        "total_us": 92367388,
+        "mean_us": 705094.56,
+        "min_us": 569692,
+        "max_us": 3358758,
+        "p50_us": 618157,
+        "p95_us": 1117127,
+        "p99_us": 3084106
+      },
+      "without_ahci": {
+        "count": 869,
+        "total_us": 44650534,
+        "mean_us": 51381.51,
+        "min_us": 44800,
+        "max_us": 190404,
+        "p50_us": 50229,
+        "p95_us": 55950,
+        "p99_us": 77389
+      },
+      "read_only": {
+        "count": 105,
+        "total_us": 72134145,
+        "mean_us": 686991.86,
+        "min_us": 569692,
+        "max_us": 3358758,
+        "p50_us": 608288,
+        "p95_us": 1117127,
+        "p99_us": 2859962
+      },
+      "with_write": {
+        "count": 26,
+        "total_us": 20233243,
+        "mean_us": 778201.65,
+        "min_us": 647513,
+        "max_us": 3084106,
+        "p50_us": 678988,
+        "p95_us": 853236,
+        "p99_us": 3084106
+      },
+      "ticks": 134,
+      "saves": 26,
+      "ahci_commands": 8248,
+      "printed_lines": 8248,
+      "omitted_lines": 0,
+      "by_tick": {
+        "idle_io": {
+          "count": 869,
+          "total_us": 44650534,
+          "mean_us": 51381.51,
+          "min_us": 44800,
+          "max_us": 190404,
+          "p50_us": 50229,
+          "p95_us": 55950,
+          "p99_us": 77389
+        },
+        "snapshot": {
+          "count": 103,
+          "total_us": 65915425,
+          "mean_us": 639955.58,
+          "min_us": 569692,
+          "max_us": 1258090,
+          "p50_us": 607402,
+          "p95_us": 835699,
+          "p99_us": 1132872
+        },
+        "save": {
+          "count": 25,
+          "total_us": 17149137,
+          "mean_us": 685965.48,
+          "min_us": 647513,
+          "max_us": 853236,
+          "p50_us": 678988,
+          "p95_us": 751258,
+          "p99_us": 853236
+        },
+        "multiple": {
+          "count": 3,
+          "total_us": 9302826,
+          "mean_us": 3100942.0,
+          "min_us": 2859962,
+          "max_us": 3358758,
+          "p50_us": 3084106,
+          "p95_us": 3358758,
+          "p99_us": 3358758
+        }
+      },
+      "over_500ms": {
+        "count": 131,
+        "without_tick": 0,
+        "total_us": 92367388
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 136.989944018,
+      "rss_kib": {
+        "first": 310048,
+        "last": 310048,
+        "min": 310048,
+        "max": 310048,
+        "delta": 0,
+        "midpoint": 310048,
+        "second_half_min": 310048,
+        "second_half_max": 310048,
+        "second_half_delta": 0,
+        "last_change": null
+      },
+      "pss_kib": {
+        "first": 290826,
+        "last": 292222,
+        "min": 290826,
+        "max": 295072,
+        "delta": 1396,
+        "midpoint": 292232,
+        "second_half_min": 292150,
+        "second_half_max": 295072,
+        "second_half_delta": -10,
+        "last_change": 1100
+      },
+      "private_kib": {
+        "first": 285628,
+        "last": 285776,
+        "min": 285612,
+        "max": 285972,
+        "delta": 148,
+        "midpoint": 285752,
+        "second_half_min": 285612,
+        "second_half_max": 285972,
+        "second_half_delta": 24,
+        "last_change": 1100
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2510,
+      "full": 0,
+      "partial": 2510,
+      "pixels": 46206768,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1261,
+      "total_rectangles": 3152
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 170,
+      "last_fnv64": "d271f5d7a77ab2d9",
+      "observed_hashes": 66,
+      "writes_after_first_flip": 66
+    }
+  },
+  {
+    "arm": "baseline",
+    "board": "virtio-gpu-pci",
+    "reuse": false,
+    "quiet": false,
+    "elf": "a2a47f429326fb456c37d0732695b2bd7392048eb74895abe6f8730d1571b10d",
+    "moves": 1220,
+    "dma": {
+      "commands": 8428,
+      "root_reads": 7809,
+      "rw_reads": 567,
+      "history_writes": 52,
+      "ticks": 137,
+      "tail": {
+        "read_requests": 0,
+        "complete_lines": 0,
+        "partial_line": false
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1261,
+      "hover_changes": 999,
+      "guest_seconds": 139.735884,
+      "fps": 7.156,
+      "intervals": {
+        "count": 1000,
+        "total_us": 139735884,
+        "mean_us": 139735.88,
+        "min_us": 45590,
+        "max_us": 4160907,
+        "p50_us": 50832,
+        "p95_us": 631078,
+        "p99_us": 831745
+      },
+      "slowest": {
+        "frame": 1018,
+        "us": 4160907,
+        "reads": 180,
+        "writes": 0
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 567,
+          "write": 52
+        },
+        "5": {
+          "read": 7809
+        }
+      },
+      "ahci_batches": {
+        "60r0w": 108,
+        "66r2w": 26,
+        "180r0w": 1
+      },
+      "stable": {
+        "free_pages": 80419,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 135,
+        "total_us": 95632828,
+        "mean_us": 708391.32,
+        "min_us": 583196,
+        "max_us": 4160907,
+        "p50_us": 617799,
+        "p95_us": 951985,
+        "p99_us": 2433562
+      },
+      "without_ahci": {
+        "count": 865,
+        "total_us": 44103056,
+        "mean_us": 50986.19,
+        "min_us": 45590,
+        "max_us": 151117,
+        "p50_us": 50387,
+        "p95_us": 55333,
+        "p99_us": 61731
+      },
+      "read_only": {
+        "count": 109,
+        "total_us": 76797080,
+        "mean_us": 704560.37,
+        "min_us": 583196,
+        "max_us": 4160907,
+        "p50_us": 611449,
+        "p95_us": 951985,
+        "p99_us": 2433562
+      },
+      "with_write": {
+        "count": 26,
+        "total_us": 18835748,
+        "mean_us": 724451.85,
+        "min_us": 662105,
+        "max_us": 1536060,
+        "p50_us": 689175,
+        "p95_us": 831745,
+        "p99_us": 1536060
+      },
+      "ticks": 137,
+      "saves": 26,
+      "ahci_commands": 8428,
+      "printed_lines": 8428,
+      "omitted_lines": 0,
+      "by_tick": {
+        "snapshot": {
+          "count": 108,
+          "total_us": 72636173,
+          "mean_us": 672557.16,
+          "min_us": 583196,
+          "max_us": 2433562,
+          "p50_us": 611296,
+          "p95_us": 950728,
+          "p99_us": 2411920
+        },
+        "idle_io": {
+          "count": 865,
+          "total_us": 44103056,
+          "mean_us": 50986.19,
+          "min_us": 45590,
+          "max_us": 151117,
+          "p50_us": 50387,
+          "p95_us": 55333,
+          "p99_us": 61731
+        },
+        "save": {
+          "count": 26,
+          "total_us": 18835748,
+          "mean_us": 724451.85,
+          "min_us": 662105,
+          "max_us": 1536060,
+          "p50_us": 689175,
+          "p95_us": 831745,
+          "p99_us": 1536060
+        },
+        "multiple": {
+          "count": 1,
+          "total_us": 4160907,
+          "mean_us": 4160907.0,
+          "min_us": 4160907,
+          "max_us": 4160907,
+          "p50_us": 4160907,
+          "p95_us": 4160907,
+          "p99_us": 4160907
+        }
+      },
+      "over_500ms": {
+        "count": 135,
+        "without_tick": 0,
+        "total_us": 95632828
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 139.081488371,
+      "rss_kib": {
+        "first": 309872,
+        "last": 309872,
+        "min": 309872,
+        "max": 309872,
+        "delta": 0,
+        "midpoint": 309872,
+        "second_half_min": 309872,
+        "second_half_max": 309872,
+        "second_half_delta": 0,
+        "last_change": null
+      },
+      "pss_kib": {
+        "first": 290717,
+        "last": 291973,
+        "min": 290717,
+        "max": 294928,
+        "delta": 1256,
+        "midpoint": 292009,
+        "second_half_min": 291973,
+        "second_half_max": 294928,
+        "second_half_delta": -36,
+        "last_change": 1100
+      },
+      "private_kib": {
+        "first": 285512,
+        "last": 285456,
+        "min": 285456,
+        "max": 285872,
+        "delta": -56,
+        "midpoint": 285500,
+        "second_half_min": 285456,
+        "second_half_max": 285872,
+        "second_half_delta": -44,
+        "last_change": 1100
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2522,
+      "full": 0,
+      "partial": 2522,
+      "pixels": 46964280,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1262,
+      "total_rectangles": 3167
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 175,
+      "last_fnv64": "050a9bc2298030e5",
+      "observed_hashes": 68,
+      "writes_after_first_flip": 68
+    }
+  },
+  {
+    "arm": "reuse",
+    "board": "virtio-vga",
+    "reuse": true,
+    "quiet": false,
+    "elf": "8e635f797616fb06d9fa18c43daacc9e8fc2b30953cf4eeb4b463d0d306facd9",
+    "moves": 1220,
+    "dma": {
+      "commands": 1814,
+      "root_reads": 1463,
+      "rw_reads": 321,
+      "history_writes": 30,
+      "ticks": 77,
+      "tail": {
+        "read_requests": 22,
+        "complete_lines": 22,
+        "partial_line": false
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1260,
+      "hover_changes": 997,
+      "guest_seconds": 76.820317,
+      "fps": 13.017,
+      "intervals": {
+        "count": 1000,
+        "total_us": 76820317,
+        "mean_us": 76820.32,
+        "min_us": 45873,
+        "max_us": 1515403,
+        "p50_us": 51333,
+        "p95_us": 297767,
+        "p99_us": 392036
+      },
+      "slowest": {
+        "frame": 255,
+        "us": 1515403,
+        "reads": 44,
+        "writes": 0
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 321,
+          "write": 30
+        },
+        "5": {
+          "read": 1463
+        }
+      },
+      "ahci_batches": {
+        "22r0w": 60,
+        "28r2w": 15,
+        "44r0w": 1
+      },
+      "stable": {
+        "free_pages": 81418,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 76,
+        "total_us": 27315098,
+        "mean_us": 359409.18,
+        "min_us": 277156,
+        "max_us": 1515403,
+        "p50_us": 304303,
+        "p95_us": 609118,
+        "p99_us": 1515403
+      },
+      "without_ahci": {
+        "count": 924,
+        "total_us": 49505219,
+        "mean_us": 53577.08,
+        "min_us": 45873,
+        "max_us": 154581,
+        "p50_us": 51136,
+        "p95_us": 63862,
+        "p99_us": 104200
+      },
+      "read_only": {
+        "count": 61,
+        "total_us": 21611778,
+        "mean_us": 354291.44,
+        "min_us": 277156,
+        "max_us": 1515403,
+        "p50_us": 299239,
+        "p95_us": 609118,
+        "p99_us": 1515403
+      },
+      "with_write": {
+        "count": 15,
+        "total_us": 5703320,
+        "mean_us": 380221.33,
+        "min_us": 355661,
+        "max_us": 399320,
+        "p50_us": 375851,
+        "p95_us": 399320,
+        "p99_us": 399320
+      },
+      "ticks": 77,
+      "saves": 15,
+      "ahci_commands": 1814,
+      "printed_lines": 1814,
+      "omitted_lines": 0,
+      "by_tick": {
+        "idle_io": {
+          "count": 924,
+          "total_us": 49505219,
+          "mean_us": 53577.08,
+          "min_us": 45873,
+          "max_us": 154581,
+          "p50_us": 51136,
+          "p95_us": 63862,
+          "p99_us": 104200
+        },
+        "snapshot": {
+          "count": 60,
+          "total_us": 20096375,
+          "mean_us": 334939.58,
+          "min_us": 277156,
+          "max_us": 1036188,
+          "p50_us": 298862,
+          "p95_us": 555618,
+          "p99_us": 1036188
+        },
+        "save": {
+          "count": 15,
+          "total_us": 5703320,
+          "mean_us": 380221.33,
+          "min_us": 355661,
+          "max_us": 399320,
+          "p50_us": 375851,
+          "p95_us": 399320,
+          "p99_us": 399320
+        },
+        "multiple": {
+          "count": 1,
+          "total_us": 1515403,
+          "mean_us": 1515403.0,
+          "min_us": 1515403,
+          "max_us": 1515403,
+          "p50_us": 1515403,
+          "p95_us": 1515403,
+          "p99_us": 1515403
+        }
+      },
+      "over_500ms": {
+        "count": 5,
+        "without_tick": 0,
+        "total_us": 4404718
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 76.810713684,
+      "rss_kib": {
+        "first": 310408,
+        "last": 310408,
+        "min": 310408,
+        "max": 310408,
+        "delta": 0,
+        "midpoint": 310408,
+        "second_half_min": 310408,
+        "second_half_max": 310408,
+        "second_half_delta": 0,
+        "last_change": null
+      },
+      "pss_kib": {
+        "first": 290855,
+        "last": 290848,
+        "min": 290844,
+        "max": 292364,
+        "delta": -7,
+        "midpoint": 290854,
+        "second_half_min": 290848,
+        "second_half_max": 292364,
+        "second_half_delta": -6,
+        "last_change": 1200
+      },
+      "private_kib": {
+        "first": 285736,
+        "last": 285728,
+        "min": 285728,
+        "max": 285776,
+        "delta": -8,
+        "midpoint": 285736,
+        "second_half_min": 285728,
+        "second_half_max": 285776,
+        "second_half_delta": -8,
+        "last_change": 1100
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2306,
+      "full": 0,
+      "partial": 2306,
+      "pixels": 33329064,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1261,
+      "total_rectangles": 2888
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 99,
+      "last_fnv64": "db060e0b052f85d0",
+      "observed_hashes": 40,
+      "writes_after_first_flip": 40
+    }
+  },
+  {
+    "arm": "reuse",
+    "board": "virtio-gpu-pci",
+    "reuse": true,
+    "quiet": false,
+    "elf": "8e635f797616fb06d9fa18c43daacc9e8fc2b30953cf4eeb4b463d0d306facd9",
+    "moves": 1220,
+    "dma": {
+      "commands": 1814,
+      "root_reads": 1463,
+      "rw_reads": 321,
+      "history_writes": 30,
+      "ticks": 77,
+      "tail": {
+        "read_requests": 7,
+        "complete_lines": 6,
+        "partial_line": false
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1259,
+      "hover_changes": 998,
+      "guest_seconds": 77.018102,
+      "fps": 12.984,
+      "intervals": {
+        "count": 1000,
+        "total_us": 77018102,
+        "mean_us": 77018.1,
+        "min_us": 43001,
+        "max_us": 2048187,
+        "p50_us": 51056,
+        "p95_us": 300007,
+        "p99_us": 394987
+      },
+      "slowest": {
+        "frame": 250,
+        "us": 2048187,
+        "reads": 50,
+        "writes": 2
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 321,
+          "write": 30
+        },
+        "5": {
+          "read": 1463
+        }
+      },
+      "ahci_batches": {
+        "22r0w": 61,
+        "50r2w": 1,
+        "28r2w": 14
+      },
+      "stable": {
+        "free_pages": 80419,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 76,
+        "total_us": 28598038,
+        "mean_us": 376289.97,
+        "min_us": 285067,
+        "max_us": 2048187,
+        "p50_us": 309606,
+        "p95_us": 807073,
+        "p99_us": 2048187
+      },
+      "without_ahci": {
+        "count": 924,
+        "total_us": 48420064,
+        "mean_us": 52402.67,
+        "min_us": 43001,
+        "max_us": 155592,
+        "p50_us": 50839,
+        "p95_us": 60168,
+        "p99_us": 80395
+      },
+      "read_only": {
+        "count": 61,
+        "total_us": 21205915,
+        "mean_us": 347637.95,
+        "min_us": 285067,
+        "max_us": 1085223,
+        "p50_us": 304159,
+        "p95_us": 696371,
+        "p99_us": 1085223
+      },
+      "with_write": {
+        "count": 15,
+        "total_us": 7392123,
+        "mean_us": 492808.2,
+        "min_us": 352662,
+        "max_us": 2048187,
+        "p50_us": 374405,
+        "p95_us": 2048187,
+        "p99_us": 2048187
+      },
+      "ticks": 77,
+      "saves": 15,
+      "ahci_commands": 1814,
+      "printed_lines": 1814,
+      "omitted_lines": 0,
+      "by_tick": {
+        "idle_io": {
+          "count": 924,
+          "total_us": 48420064,
+          "mean_us": 52402.67,
+          "min_us": 43001,
+          "max_us": 155592,
+          "p50_us": 50839,
+          "p95_us": 60168,
+          "p99_us": 80395
+        },
+        "snapshot": {
+          "count": 61,
+          "total_us": 21205915,
+          "mean_us": 347637.95,
+          "min_us": 285067,
+          "max_us": 1085223,
+          "p50_us": 304159,
+          "p95_us": 696371,
+          "p99_us": 1085223
+        },
+        "multiple": {
+          "count": 1,
+          "total_us": 2048187,
+          "mean_us": 2048187.0,
+          "min_us": 2048187,
+          "max_us": 2048187,
+          "p50_us": 2048187,
+          "p95_us": 2048187,
+          "p99_us": 2048187
+        },
+        "save": {
+          "count": 14,
+          "total_us": 5343936,
+          "mean_us": 381709.71,
+          "min_us": 352662,
+          "max_us": 439144,
+          "p50_us": 372972,
+          "p95_us": 439144,
+          "p99_us": 439144
+        }
+      },
+      "over_500ms": {
+        "count": 6,
+        "without_tick": 0,
+        "total_us": 6008817
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 76.998432409,
+      "rss_kib": {
+        "first": 309868,
+        "last": 309868,
+        "min": 309868,
+        "max": 309868,
+        "delta": 0,
+        "midpoint": 309868,
+        "second_half_min": 309868,
+        "second_half_max": 309868,
+        "second_half_delta": 0,
+        "last_change": null
+      },
+      "pss_kib": {
+        "first": 290333,
+        "last": 290327,
+        "min": 290314,
+        "max": 291854,
+        "delta": -6,
+        "midpoint": 290327,
+        "second_half_min": 290314,
+        "second_half_max": 291854,
+        "second_half_delta": 0,
+        "last_change": 1200
+      },
+      "private_kib": {
+        "first": 285224,
+        "last": 285232,
+        "min": 285220,
+        "max": 285308,
+        "delta": 8,
+        "midpoint": 285220,
+        "second_half_min": 285220,
+        "second_half_max": 285308,
+        "second_half_delta": 12,
+        "last_change": 1100
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2300,
+      "full": 0,
+      "partial": 2300,
+      "pixels": 33081800,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1259,
+      "total_rectangles": 2876
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 99,
+      "last_fnv64": "4363472a238c00a9",
+      "observed_hashes": 40,
+      "writes_after_first_flip": 40
+    }
+  },
+  {
+    "arm": "quiet",
+    "board": "virtio-vga",
+    "reuse": false,
+    "quiet": true,
+    "elf": "4b61e5f63ea196a193cca52478325131d4c6660421c6a556c88c1184ecdffc41",
+    "moves": 1220,
+    "dma": {
+      "commands": 5852,
+      "root_reads": 5415,
+      "rw_reads": 399,
+      "history_writes": 38,
+      "ticks": 95,
+      "tail": {
+        "read_requests": 1,
+        "complete_lines": 0,
+        "partial_line": true
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1263,
+      "hover_changes": 1000,
+      "guest_seconds": 95.51768,
+      "fps": 10.469,
+      "intervals": {
+        "count": 1000,
+        "total_us": 95517680,
+        "mean_us": 95517.68,
+        "min_us": 37621,
+        "max_us": 1223698,
+        "p50_us": 51869,
+        "p95_us": 465795,
+        "p99_us": 534403
+      },
+      "slowest": {
+        "frame": 217,
+        "us": 1223698,
+        "reads": 60,
+        "writes": 0
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 399,
+          "write": 38
+        },
+        "5": {
+          "read": 5415
+        }
+      },
+      "ahci_batches": {
+        "60r0w": 76,
+        "66r2w": 19
+      },
+      "stable": {
+        "free_pages": 81418,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 95,
+        "total_us": 47652534,
+        "mean_us": 501605.62,
+        "min_us": 424964,
+        "max_us": 1223698,
+        "p50_us": 466691,
+        "p95_us": 787899,
+        "p99_us": 1223698
+      },
+      "without_ahci": {
+        "count": 905,
+        "total_us": 47865146,
+        "mean_us": 52889.66,
+        "min_us": 37621,
+        "max_us": 187236,
+        "p50_us": 51522,
+        "p95_us": 58321,
+        "p99_us": 78174
+      },
+      "read_only": {
+        "count": 76,
+        "total_us": 37521709,
+        "mean_us": 493706.7,
+        "min_us": 424964,
+        "max_us": 1223698,
+        "p50_us": 461663,
+        "p95_us": 787899,
+        "p99_us": 1223698
+      },
+      "with_write": {
+        "count": 19,
+        "total_us": 10130825,
+        "mean_us": 533201.32,
+        "min_us": 474317,
+        "max_us": 857823,
+        "p50_us": 506319,
+        "p95_us": 857823,
+        "p99_us": 857823
+      },
+      "ticks": 95,
+      "saves": 19,
+      "ahci_commands": 5852,
+      "printed_lines": 0,
+      "omitted_lines": 5852,
+      "by_tick": {
+        "idle_io": {
+          "count": 905,
+          "total_us": 47865146,
+          "mean_us": 52889.66,
+          "min_us": 37621,
+          "max_us": 187236,
+          "p50_us": 51522,
+          "p95_us": 58321,
+          "p99_us": 78174
+        },
+        "snapshot": {
+          "count": 76,
+          "total_us": 37521709,
+          "mean_us": 493706.7,
+          "min_us": 424964,
+          "max_us": 1223698,
+          "p50_us": 461663,
+          "p95_us": 787899,
+          "p99_us": 1223698
+        },
+        "save": {
+          "count": 19,
+          "total_us": 10130825,
+          "mean_us": 533201.32,
+          "min_us": 474317,
+          "max_us": 857823,
+          "p50_us": 506319,
+          "p95_us": 857823,
+          "p99_us": 857823
+        }
+      },
+      "over_500ms": {
+        "count": 23,
+        "without_tick": 0,
+        "total_us": 14691938
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 95.497607148,
+      "rss_kib": {
+        "first": 310096,
+        "last": 310032,
+        "min": 310032,
+        "max": 310096,
+        "delta": -64,
+        "midpoint": 310032,
+        "second_half_min": 310032,
+        "second_half_max": 310032,
+        "second_half_delta": 0,
+        "last_change": 600
+      },
+      "pss_kib": {
+        "first": 290765,
+        "last": 290729,
+        "min": 289763,
+        "max": 290767,
+        "delta": -36,
+        "midpoint": 289784,
+        "second_half_min": 289763,
+        "second_half_max": 290744,
+        "second_half_delta": 945,
+        "last_change": 1200
+      },
+      "private_kib": {
+        "first": 285744,
+        "last": 285820,
+        "min": 285696,
+        "max": 285828,
+        "delta": 76,
+        "midpoint": 285708,
+        "second_half_min": 285708,
+        "second_half_max": 285828,
+        "second_half_delta": 112,
+        "last_change": 1100
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2376,
+      "full": 0,
+      "partial": 2376,
+      "pixels": 37879376,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1263,
+      "total_rectangles": 3007
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 128,
+      "last_fnv64": "3dfb1c40e028ac73",
+      "observed_hashes": 29,
+      "writes_after_first_flip": 52
+    }
+  },
+  {
+    "arm": "quiet",
+    "board": "virtio-gpu-pci",
+    "reuse": false,
+    "quiet": true,
+    "elf": "4b61e5f63ea196a193cca52478325131d4c6660421c6a556c88c1184ecdffc41",
+    "moves": 1220,
+    "dma": {
+      "commands": 5852,
+      "root_reads": 5415,
+      "rw_reads": 399,
+      "history_writes": 38,
+      "ticks": 95,
+      "tail": {
+        "read_requests": 8,
+        "complete_lines": 7,
+        "partial_line": false
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1261,
+      "hover_changes": 998,
+      "guest_seconds": 94.870127,
+      "fps": 10.541,
+      "intervals": {
+        "count": 1000,
+        "total_us": 94870127,
+        "mean_us": 94870.13,
+        "min_us": 44991,
+        "max_us": 1271732,
+        "p50_us": 51589,
+        "p95_us": 459540,
+        "p99_us": 533604
+      },
+      "slowest": {
+        "frame": 203,
+        "us": 1271732,
+        "reads": 60,
+        "writes": 0
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 399,
+          "write": 38
+        },
+        "5": {
+          "read": 5415
+        }
+      },
+      "ahci_batches": {
+        "60r0w": 76,
+        "66r2w": 19
+      },
+      "stable": {
+        "free_pages": 80419,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 95,
+        "total_us": 47281330,
+        "mean_us": 497698.21,
+        "min_us": 423956,
+        "max_us": 1271732,
+        "p50_us": 461813,
+        "p95_us": 803541,
+        "p99_us": 1271732
+      },
+      "without_ahci": {
+        "count": 905,
+        "total_us": 47588797,
+        "mean_us": 52584.31,
+        "min_us": 44991,
+        "max_us": 159415,
+        "p50_us": 51261,
+        "p95_us": 58912,
+        "p99_us": 73581
+      },
+      "read_only": {
+        "count": 76,
+        "total_us": 37023299,
+        "mean_us": 487148.67,
+        "min_us": 423956,
+        "max_us": 1271732,
+        "p50_us": 451353,
+        "p95_us": 775294,
+        "p99_us": 1271732
+      },
+      "with_write": {
+        "count": 19,
+        "total_us": 10258031,
+        "mean_us": 539896.37,
+        "min_us": 475951,
+        "max_us": 864447,
+        "p50_us": 502327,
+        "p95_us": 864447,
+        "p99_us": 864447
+      },
+      "ticks": 95,
+      "saves": 19,
+      "ahci_commands": 5852,
+      "printed_lines": 0,
+      "omitted_lines": 5852,
+      "by_tick": {
+        "idle_io": {
+          "count": 905,
+          "total_us": 47588797,
+          "mean_us": 52584.31,
+          "min_us": 44991,
+          "max_us": 159415,
+          "p50_us": 51261,
+          "p95_us": 58912,
+          "p99_us": 73581
+        },
+        "snapshot": {
+          "count": 76,
+          "total_us": 37023299,
+          "mean_us": 487148.67,
+          "min_us": 423956,
+          "max_us": 1271732,
+          "p50_us": 451353,
+          "p95_us": 775294,
+          "p99_us": 1271732
+        },
+        "save": {
+          "count": 19,
+          "total_us": 10258031,
+          "mean_us": 539896.37,
+          "min_us": 475951,
+          "max_us": 864447,
+          "p50_us": 502327,
+          "p95_us": 864447,
+          "p99_us": 864447
+        }
+      },
+      "over_500ms": {
+        "count": 23,
+        "without_tick": 0,
+        "total_us": 14622644
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 94.791098089,
+      "rss_kib": {
+        "first": 309940,
+        "last": 309876,
+        "min": 309876,
+        "max": 309940,
+        "delta": -64,
+        "midpoint": 309876,
+        "second_half_min": 309876,
+        "second_half_max": 309876,
+        "second_half_delta": 0,
+        "last_change": 600
+      },
+      "pss_kib": {
+        "first": 290524,
+        "last": 290359,
+        "min": 289451,
+        "max": 290546,
+        "delta": -165,
+        "midpoint": 289468,
+        "second_half_min": 289451,
+        "second_half_max": 290368,
+        "second_half_delta": 891,
+        "last_change": 1200
+      },
+      "private_kib": {
+        "first": 285440,
+        "last": 285300,
+        "min": 285300,
+        "max": 285524,
+        "delta": -140,
+        "midpoint": 285300,
+        "second_half_min": 285300,
+        "second_half_max": 285300,
+        "second_half_delta": 0,
+        "last_change": 700
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2378,
+      "full": 0,
+      "partial": 2378,
+      "pixels": 37874136,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1261,
+      "total_rectangles": 3001
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 129,
+      "last_fnv64": "99817558f0d2374b",
+      "observed_hashes": 29,
+      "writes_after_first_flip": 52
+    }
+  },
+  {
+    "arm": "both",
+    "board": "virtio-vga",
+    "reuse": true,
+    "quiet": true,
+    "elf": "38444d051e372a29d11063496993254311ada501dbb6d7a0adb85ac0bed5d12d",
+    "moves": 1220,
+    "dma": {
+      "commands": 1652,
+      "root_reads": 1330,
+      "rw_reads": 294,
+      "history_writes": 28,
+      "ticks": 70,
+      "tail": {
+        "read_requests": 0,
+        "complete_lines": 0,
+        "partial_line": false
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1261,
+      "hover_changes": 1000,
+      "guest_seconds": 70.222257,
+      "fps": 14.24,
+      "intervals": {
+        "count": 1000,
+        "total_us": 70222257,
+        "mean_us": 70222.26,
+        "min_us": 42760,
+        "max_us": 1660360,
+        "p50_us": 51563,
+        "p95_us": 229758,
+        "p99_us": 308621
+      },
+      "slowest": {
+        "frame": 516,
+        "us": 1660360,
+        "reads": 22,
+        "writes": 0
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 294,
+          "write": 28
+        },
+        "5": {
+          "read": 1330
+        }
+      },
+      "ahci_batches": {
+        "22r0w": 56,
+        "28r2w": 14
+      },
+      "stable": {
+        "free_pages": 81418,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 70,
+        "total_us": 21023478,
+        "mean_us": 300335.4,
+        "min_us": 214974,
+        "max_us": 1660360,
+        "p50_us": 242878,
+        "p95_us": 561475,
+        "p99_us": 1660360
+      },
+      "without_ahci": {
+        "count": 930,
+        "total_us": 49198779,
+        "mean_us": 52901.91,
+        "min_us": 42760,
+        "max_us": 247401,
+        "p50_us": 51290,
+        "p95_us": 58532,
+        "p99_us": 83693
+      },
+      "read_only": {
+        "count": 56,
+        "total_us": 16829219,
+        "mean_us": 300521.77,
+        "min_us": 214974,
+        "max_us": 1660360,
+        "p50_us": 233563,
+        "p95_us": 868990,
+        "p99_us": 1660360
+      },
+      "with_write": {
+        "count": 14,
+        "total_us": 4194259,
+        "mean_us": 299589.93,
+        "min_us": 269116,
+        "max_us": 341812,
+        "p50_us": 295376,
+        "p95_us": 341812,
+        "p99_us": 341812
+      },
+      "ticks": 70,
+      "saves": 14,
+      "ahci_commands": 1652,
+      "printed_lines": 0,
+      "omitted_lines": 1652,
+      "by_tick": {
+        "idle_io": {
+          "count": 930,
+          "total_us": 49198779,
+          "mean_us": 52901.91,
+          "min_us": 42760,
+          "max_us": 247401,
+          "p50_us": 51290,
+          "p95_us": 58532,
+          "p99_us": 83693
+        },
+        "snapshot": {
+          "count": 56,
+          "total_us": 16829219,
+          "mean_us": 300521.77,
+          "min_us": 214974,
+          "max_us": 1660360,
+          "p50_us": 233563,
+          "p95_us": 868990,
+          "p99_us": 1660360
+        },
+        "save": {
+          "count": 14,
+          "total_us": 4194259,
+          "mean_us": 299589.93,
+          "min_us": 269116,
+          "max_us": 341812,
+          "p50_us": 295376,
+          "p95_us": 341812,
+          "p99_us": 341812
+        }
+      },
+      "over_500ms": {
+        "count": 4,
+        "without_tick": 0,
+        "total_us": 4417036
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 70.20765741,
+      "rss_kib": {
+        "first": 310064,
+        "last": 310064,
+        "min": 310064,
+        "max": 310064,
+        "delta": 0,
+        "midpoint": 310064,
+        "second_half_min": 310064,
+        "second_half_max": 310064,
+        "second_half_delta": 0,
+        "last_change": null
+      },
+      "pss_kib": {
+        "first": 292136,
+        "last": 292063,
+        "min": 290530,
+        "max": 292136,
+        "delta": -73,
+        "midpoint": 290553,
+        "second_half_min": 290530,
+        "second_half_max": 292063,
+        "second_half_delta": 1510,
+        "last_change": 1200
+      },
+      "private_kib": {
+        "first": 285672,
+        "last": 285564,
+        "min": 285492,
+        "max": 285672,
+        "delta": -108,
+        "midpoint": 285492,
+        "second_half_min": 285492,
+        "second_half_max": 285564,
+        "second_half_delta": 72,
+        "last_change": 1200
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2274,
+      "full": 0,
+      "partial": 2274,
+      "pixels": 31440524,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1262,
+      "total_rectangles": 2851
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 89,
+      "last_fnv64": "468f34743ddd7f6a",
+      "observed_hashes": 19,
+      "writes_after_first_flip": 36
+    }
+  },
+  {
+    "arm": "both",
+    "board": "virtio-gpu-pci",
+    "reuse": true,
+    "quiet": true,
+    "elf": "38444d051e372a29d11063496993254311ada501dbb6d7a0adb85ac0bed5d12d",
+    "moves": 1220,
+    "dma": {
+      "commands": 1630,
+      "root_reads": 1311,
+      "rw_reads": 291,
+      "history_writes": 28,
+      "ticks": 69,
+      "tail": {
+        "read_requests": 22,
+        "complete_lines": 22,
+        "partial_line": false
+      }
+    },
+    "guest": {
+      "start": 200,
+      "end": 1200,
+      "completions": 1256,
+      "hover_changes": 999,
+      "guest_seconds": 69.974988,
+      "fps": 14.291,
+      "intervals": {
+        "count": 1000,
+        "total_us": 69974988,
+        "mean_us": 69974.99,
+        "min_us": 46116,
+        "max_us": 2874303,
+        "p50_us": 51425,
+        "p95_us": 224268,
+        "p99_us": 284481
+      },
+      "slowest": {
+        "frame": 506,
+        "us": 2874303,
+        "reads": 44,
+        "writes": 0
+      },
+      "ahci_by_port": {
+        "4": {
+          "read": 291,
+          "write": 28
+        },
+        "5": {
+          "read": 1311
+        }
+      },
+      "ahci_batches": {
+        "22r0w": 53,
+        "28r2w": 14,
+        "44r0w": 1
+      },
+      "stable": {
+        "free_pages": 80419,
+        "live_bytes": 0,
+        "live_count": 0,
+        "window_used": 0,
+        "window_mapped": 65536,
+        "oom": 0,
+        "isr_refused": 0,
+        "mmio": 3,
+        "dma": 7,
+        "virtio_pages": 2076,
+        "va": 17
+      },
+      "cumulative": {
+        "peak_bytes": [
+          0,
+          0
+        ],
+        "alloc_calls": [
+          0,
+          0
+        ],
+        "dealloc_calls": [
+          0,
+          0
+        ]
+      },
+      "with_ahci": {
+        "count": 68,
+        "total_us": 20500379,
+        "mean_us": 301476.16,
+        "min_us": 219151,
+        "max_us": 2874303,
+        "p50_us": 242524,
+        "p95_us": 384854,
+        "p99_us": 2874303
+      },
+      "without_ahci": {
+        "count": 932,
+        "total_us": 49474609,
+        "mean_us": 53084.34,
+        "min_us": 46116,
+        "max_us": 200844,
+        "p50_us": 51186,
+        "p95_us": 59600,
+        "p99_us": 97723
+      },
+      "read_only": {
+        "count": 54,
+        "total_us": 16441474,
+        "mean_us": 304471.74,
+        "min_us": 219151,
+        "max_us": 2874303,
+        "p50_us": 227843,
+        "p95_us": 410535,
+        "p99_us": 2874303
+      },
+      "with_write": {
+        "count": 14,
+        "total_us": 4058905,
+        "mean_us": 289921.79,
+        "min_us": 265923,
+        "max_us": 332108,
+        "p50_us": 278687,
+        "p95_us": 332108,
+        "p99_us": 332108
+      },
+      "ticks": 69,
+      "saves": 14,
+      "ahci_commands": 1630,
+      "printed_lines": 0,
+      "omitted_lines": 1630,
+      "by_tick": {
+        "idle_io": {
+          "count": 932,
+          "total_us": 49474609,
+          "mean_us": 53084.34,
+          "min_us": 46116,
+          "max_us": 200844,
+          "p50_us": 51186,
+          "p95_us": 59600,
+          "p99_us": 97723
+        },
+        "snapshot": {
+          "count": 53,
+          "total_us": 13567171,
+          "mean_us": 255984.36,
+          "min_us": 219151,
+          "max_us": 977491,
+          "p50_us": 227843,
+          "p95_us": 384854,
+          "p99_us": 977491
+        },
+        "save": {
+          "count": 14,
+          "total_us": 4058905,
+          "mean_us": 289921.79,
+          "min_us": 265923,
+          "max_us": 332108,
+          "p50_us": 278687,
+          "p95_us": 332108,
+          "p99_us": 332108
+        },
+        "multiple": {
+          "count": 1,
+          "total_us": 2874303,
+          "mean_us": 2874303.0,
+          "min_us": 2874303,
+          "max_us": 2874303,
+          "p50_us": 2874303,
+          "p95_us": 2874303,
+          "p99_us": 2874303
+        }
+      },
+      "over_500ms": {
+        "count": 2,
+        "without_tick": 0,
+        "total_us": 3851794
+      }
+    },
+    "host": {
+      "samples": 11,
+      "first": 200,
+      "last": 1200,
+      "host_seconds": 69.931493334,
+      "rss_kib": {
+        "first": 309720,
+        "last": 309720,
+        "min": 309720,
+        "max": 309720,
+        "delta": 0,
+        "midpoint": 309720,
+        "second_half_min": 309720,
+        "second_half_max": 309720,
+        "second_half_delta": 0,
+        "last_change": null
+      },
+      "pss_kib": {
+        "first": 291813,
+        "last": 291864,
+        "min": 290387,
+        "max": 291900,
+        "delta": 51,
+        "midpoint": 290430,
+        "second_half_min": 290412,
+        "second_half_max": 291864,
+        "second_half_delta": 1434,
+        "last_change": 1200
+      },
+      "private_kib": {
+        "first": 285392,
+        "last": 285540,
+        "min": 285380,
+        "max": 285576,
+        "delta": 148,
+        "midpoint": 285520,
+        "second_half_min": 285520,
+        "second_half_max": 285540,
+        "second_half_delta": 20,
+        "last_change": 1200
+      }
+    },
+    "device": {
+      "flips": 1000,
+      "rectangles": 2268,
+      "full": 0,
+      "partial": 2268,
+      "pixels": 31061768,
+      "res1": 500,
+      "res3": 500,
+      "cursor_moves": 1259,
+      "cursor_updates": 15,
+      "total_flips": 1257,
+      "total_rectangles": 2831
+    },
+    "images": {
+      "hover_frames": 6,
+      "desktop_frames": 8,
+      "row_pixels": 7072,
+      "changed_pixels": 5743
+    },
+    "history": {
+      "sector": 80,
+      "samples": 88,
+      "last_fnv64": "1f5642b95db70652",
+      "observed_hashes": 19,
+      "writes_after_first_flip": 36
+    }
+  }
+]

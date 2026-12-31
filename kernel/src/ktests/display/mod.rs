@@ -43,7 +43,7 @@ use crate::ktest;
 #[cfg(feature = "framebuffer")]
 fn vram_fingerprint() -> Option<(u64, u64)> {
     use crate::display::frame::Frame;
-    let f = Frame::init().ok()?;
+    let f = Frame::output().ok()?;
     let (w, h, _) = f.geom();
     let sx = (w / 24).max(1);
     let sy = (h / 24).max(1);
@@ -66,10 +66,10 @@ fn vram_fingerprint() -> Option<(u64, u64)> {
 #[cfg(feature = "framebuffer")]
 fn vram_is_clean(tag: &str) -> bool {
     use crate::display::frame::Frame;
-    let f = match Frame::init() {
+    let f = match Frame::output() {
         Ok(f) => f,
         Err(e) => {
-            crate::log_fatal!("{}: 判据不成立 Frame::init 失败 {:?}", tag, e);
+            crate::log_fatal!("{}: 判据不成立 Frame::output 失败 {:?}", tag, e);
             return false;
         }
     };
@@ -135,14 +135,14 @@ fn t_fb_pattern() -> bool {
     // 用例自足（AGENTS.md）：`.ktests` 顺序由链接器决定，不假设别人已经 init 过。
     // 非 `fbcon-live` 档 `enable_double_buffer` 不调用，`mut` 仅在该档需要。
     #[cfg_attr(not(feature = "fbcon-live"), allow(unused_mut))]
-    let mut f = match Frame::init() {
+    let mut f = match Frame::output() {
         Ok(f) => f,
         Err(FrameError::NotProvided) => {
             crate::log_fatal!("fb: 判据不成立 没有帧缓冲（启动信息没给）");
             return false;
         }
         Err(e) => {
-            crate::log_fatal!("fb: 判据不成立 Frame::init 失败 {:?}", e);
+            crate::log_fatal!("fb: 判据不成立 Frame::output 失败 {:?}", e);
             return false;
         }
     };
@@ -173,7 +173,11 @@ fn t_fb_pattern() -> bool {
         crate::log_fatal!("fb: 判据不成立 draw_test_pattern 失败 {:?}", e);
         return false;
     }
-    // 逐采样点读回（读的是**当前显存**，不是 back buffer——`put` 在非双缓冲时直写）
+    // 取样档提交到当前设备。fbcon-live 档只画离屏缓冲，不能闪出三色图案。
+    if !offscreen && f.present_checked().is_err() {
+        crate::log_fatal!("fb: 图案提交失败");
+        return false;
+    }
     let samples = f.samples();
     let mut ok_n = 0usize;
     for (name, x, y, want) in samples.iter() {
@@ -364,20 +368,24 @@ ktest!(KT_FB_PATTERN, t_fb_pattern);
 fn t_fb_map_wc() -> bool {
     use crate::arch::x86_64::cpu;
     use crate::display::frame::Frame;
-    let f = match Frame::init() {
+    let f = match Frame::output() {
         Ok(f) => f,
         Err(e) => {
-            crate::log_fatal!("fbmap: 判据不成立 Frame::init 失败 {:?}", e);
+            crate::log_fatal!("fbmap: 判据不成立 Frame::output 失败 {:?}", e);
             return false;
         }
     };
-    let (_, _, _, ours) = f.addrs();
-    if ours == 0 {
-        // ADR-908：GPU 独占（virtio-gpu + Limine 无帧缓冲）时 Frame 是逻辑帧缓冲，
-        // 没有 MMIO 窗口，WC 页表映射这一格不适用。
-        crate::log_info!("fbmap: GPU 逻辑帧缓冲无 MMIO 窗口（不适用）⇒ true");
-        return true;
+    // ADR-769 的 WC 叶子只属于固件窗口。VirtIO 扫描的是 DriverCtx
+    // 管理的 DMA，不能解引用虚构的固件地址或重绑正在使用的设备。
+    if crate::display::output::is_gpu() {
+        let (w, h, pitch) = f.geom();
+        let ok = f.addrs() == (0, 0, 0, 0) && pitch == w * 4
+            && f.read_vram(0, 0).is_ok() && f.read_vram(w - 1, h - 1).is_ok()
+            && f.read_vram(w, h - 1).is_err() && f.read_vram(w - 1, h).is_err();
+        crate::log_info!("fbmap: virtio-gpu DMA bounds={} firmware_wc=not-applicable", ok);
+        return ok;
     }
+    let (_, _, _, ours) = f.addrs();
     let leaf = match crate::mm::leaf_value(ours) {
         Some(v) => v,
         None => {
@@ -655,7 +663,7 @@ fn t_tile_geom() -> bool {
     let ok_outer_corner = {
         use crate::fbcon::{MenuRow, Term};
         use crate::frame::Frame;
-        match Frame::init() {
+        match Frame::output() {
             Ok(f) => match Term::new(&f) {
                 Some(t) => {
                     let rows = [MenuRow { label: "新建 shell", hint: "", dim: false }];
@@ -692,7 +700,7 @@ fn t_tile_geom() -> bool {
     let ok_full_body = {
         use crate::fbcon::Term;
         use crate::frame::Frame;
-        match Frame::init() {
+        match Frame::output() {
             Ok(f) => {
                 let fh = f.geom().1;
                 match Term::new(&f) {
@@ -896,7 +904,7 @@ fn t_tile_geom() -> bool {
             && sel_row_span(&sel_all(39, 157), 38, 157) == Some((0, 157))
             && sel_row_span(&Sel { r0: 3, c0: 0, r1: 3, c1: 0 }, 3, 157).is_none();
         // 像素证人：真 Frame 上铺一个选区，选区内格底被混色、选区外不动。
-        let px_ok = match crate::frame::Frame::init() {
+        let px_ok = match crate::frame::Frame::output() {
             Ok(f) => match crate::fbcon::Term::new(&f) {
                 Some(t) => {
                     let s = Sel { r0: 0, c0: 1, r1: 0, c1: 3 };
@@ -1042,8 +1050,6 @@ ktest!(KT_KBD_INJECT, t_kbd_inject);
 
 /// ADR-239：图形设备层字节部分的判据。
 mod gpu;
-#[cfg(feature = "virtio-gpu")]
-mod virtio_gpu;
 
 
 /// **`Term::clear()` 必须覆盖整屏**（2026-12-05，用户截图驱动）。
@@ -1062,10 +1068,10 @@ mod virtio_gpu;
 #[cfg(feature = "fbcon-live")]
 fn t_fbcon_clear_covers_screen() -> bool {
     use crate::display::frame::Frame;
-    let mut f = match Frame::init() {
+    let mut f = match Frame::output() {
         Ok(f) => f,
         Err(e) => {
-            crate::log_fatal!("fbclear: 判据不成立 Frame::init 失败 {:?}", e);
+            crate::log_fatal!("fbclear: 判据不成立 Frame::output 失败 {:?}", e);
             return false;
         }
     };
@@ -1251,21 +1257,15 @@ fn t_surface_object() -> bool {
 #[cfg(all(feature = "framebuffer", feature = "handles"))]
 ktest!(KT_SURFACE, t_surface_object);
 
-/// ADR-352 §2.6：表面能被 14 号 `aspace_map` 铺进 AS。
-///
-/// ## 判据（每格都要能红）
-///
-/// ① 建一块 64x64 的表面（16 页），`surface_map_blocks` 铺进**内核 AS** 成功；
-/// ② 铺进去之后，从映射的 VA **读回**表面里写过的字节（证明真的共享同一块物理内存，
-///    不是"映射登记成功但背后没页"）；
-/// ③ 块数 = ceil(pages / MAX_AS_MAP_PAGES)，64x64 = 16 页 ⇒ 1 块；
-/// ④ 负样本：把 `take` 写死成 `seg_n`（超过 16 页）⇒ `aspace_map_self` 会拒（帧数组越界），
-///    这条用例红。
-///
-/// ## 为什么用内核 AS 而不是用户 AS
-///
-/// 内核 AS 就是当前 AS，读回不需要切 CR3 —— 判据只证"映射与共享"，不证"用户态能访问"，
-/// 后者要真跑一个用户程序，是另一条用例（今天没有）。
+#[cfg(all(feature = "framebuffer", feature = "handles"))]
+mod surface_pair;
+#[cfg(feature = "aui-pair-input")]
+pub(crate) use surface_pair::interactive as pair_input;
+
+/// ADR-352 §2.6 / ADR-359：先直接验证映射函数，再经 14 号分派验证失败回滚。
+/// 64×64 为 4 页、1 块，铺进内核 AS 后经 HHDM 读回首个字。
+/// 再用两张 240×320 表面验证三个独立 AS 的共享、访问权限和冲突回滚。
+/// 最后让两个独立 Ring 3 进程填色，经服务页表读回，核对终止与正常退出后的资源。
 #[cfg(all(feature = "framebuffer", feature = "handles"))]
 fn t_surface_map() -> bool {
     use crate::display::surface;
@@ -1312,7 +1312,7 @@ fn t_surface_map() -> bool {
     // **不读映射的用户 VA**：内核 AS 里访问用户半区会 #PF（SMAP/SMEP 与 U/S 位），
     // 实测 `run-21987` 就是 `cr2=0x100104000` 崩在这里。
     // 所以本用例证的是"表面页可读写 + 块数正确"，**不证"用户态能访问那一段 VA"**
-    // ——后者要真跑一个 ring3 程序，是另一条用例（今天没有，如实记）。
+    // 下面的 surface_pair::verify 会另起两个 Ring 3 客户，独立验证用户写入。
     let mut readback_ok = false;
     if block_ok {
         if let Some(seg) = surface::seg_at(slot, gen, 0) {
@@ -1333,9 +1333,11 @@ fn t_surface_map() -> bool {
     let expect_blocks = (info.pages as usize + mm::MAX_AS_MAP_PAGES - 1) / mm::MAX_AS_MAP_PAGES;
     let count_ok = nblocks == expect_blocks && pages_total == info.pages as usize;
 
-    // 收尾：drop 掉 blocks（自动解映射），还 VA，销毁表面。
+    // 没铺出第一块时才需手动归还 VA，否则由映射柄负责。
+    if blocks.is_empty() {
+        mm::release_va(va.0);
+    }
     drop(blocks);
-    mm::release_va(va.0);
     let _ = surface::destroy(slot, gen);
 
     let ok = block_ok && readback_ok && count_ok;
@@ -1346,7 +1348,7 @@ fn t_surface_map() -> bool {
     if !ok {
         crate::log_fatal!("surface-map: 判据不成立（映射/读回/块数 三项之一失败）");
     }
-    ok
+    ok && surface_pair::verify()
 }
 /// **极简探针**：只证"内核 AS 里 alloc VA + 映射一页 + drop 能解映射"，
 /// 不碰表面、不用 Vec。用来定位 `t_surface_map` 的 HANG 到底在不在映射本身。
@@ -1500,6 +1502,83 @@ fn t_display_submit() -> bool {
 #[cfg(feature = "framebuffer")]
 ktest!(KT_DISPLAY_SUBMIT, t_display_submit);
 
+/// G5：1040 × 63 + 16 = 65536。第 63 行的两个相邻像素分属两个物理段，
+/// 且都在随后 D2 绿块覆盖的范围内。这里只验绘制结果，实际扫描输出由 QMP 对账。
+#[cfg(feature = "framebuffer")]
+fn check_submit_spans(owner: (usize, u32), slot: u16, gen: u32) -> Option<bool> {
+    use crate::display::{frame::Frame, submit, surface};
+    use crate::display::submit::{DirtyRect, PresentError};
+    use crate::memory::mm::PAGE;
+
+    // 只有本用例持有这张未外借的表面，两个窗口都在销毁前失效。
+    let hhdm = crate::limine::hhdm_offset();
+    if hhdm == 0 {
+        return None;
+    }
+    let segment = |index| {
+        let seg = surface::seg_at(slot, gen, index)?;
+        let base = hhdm.checked_add(seg.base_page.checked_mul(PAGE as u64)?)?;
+        let bytes = usize::from(seg.n) * PAGE;
+        base.checked_add(bytes as u64)?;
+        Some(crate::hw::MmioWindow::of_mapped(base, bytes))
+    };
+    let left = segment(0)?;
+    let right = segment(1)?;
+    let last = left.len().checked_sub(4)?;
+    left.write32(last, 0xff00_00).ok()?;
+    right.write32(0, 0x00_00ff).ok()?;
+    let pair = DirtyRect { x: 15, y: 63, w: 2, h: 1 };
+    if submit::present_rects(owner, slot, gen, &[pair]) != Ok(8) {
+        return Some(false);
+    }
+    let frame = Frame::output().ok()?;
+    let unchanged = || frame.read_vram(15, 63) == Ok(frame.packed(0xff00_00))
+        && frame.read_vram(16, 63) == Ok(frame.packed(0x00_00ff));
+    if !unchanged() {
+        return Some(false);
+    }
+
+    // 改变源像素再喂错误批次，确保先写第一条、后报第二条越界也会红。
+    left.write32(last, 0).ok()?;
+    right.write32(0, 0).ok()?;
+    let before = submit::counters();
+    let bad = DirtyRect { x: 1039, ..pair };
+    Some(submit::present_rects((owner.0 + 1, owner.1), slot, gen, &[pair]) == Err(PresentError::Denied)
+        && submit::present_rects((owner.0, owner.1 + 1), slot, gen, &[pair]) == Err(PresentError::Denied)
+        && submit::present_rects(owner, slot, gen.wrapping_sub(1), &[pair]) == Err(PresentError::Denied)
+        && submit::present_rects(owner, slot, gen, &[pair, bad]) == Err(PresentError::OutOfBounds)
+        && submit::counters() == before && unchanged())
+}
+
+/// ADR-758: drain old input *before* publishing the anchor, then accept
+/// just this capture's keyboard make code. Never poll a driver-owned IRQ.
+#[cfg(any(feature = "virtio-gpu", feature = "framebuffer"))]
+pub(super) fn capture_barrier(make: u8, ready: impl FnOnce()) -> (bool, u64, u32) {
+    use crate::bus::hw::inb;
+    if cfg!(feature = "ps2-kbd") {
+        return (false, 0, 0);
+    }
+    let mut drained = 0;
+    while drained < 16 && inb(0x64) & 1 != 0 {
+        let _ = inb(0x60);
+        drained += 1;
+    }
+    ready();
+    let start = crate::time::tsc::now();
+    let deadline = crate::clock::window_cycles(500);
+    loop {
+        let elapsed = crate::time::tsc::now().wrapping_sub(start);
+        if elapsed >= deadline {
+            return (false, elapsed, drained);
+        }
+        let status = inb(0x64);
+        if status & 1 != 0 && inb(0x60) == make && status & 0xe0 == 0 {
+            return (true, elapsed, drained);
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// ADR-355 §5.1 的五条判据（D1/D2/D3/D4/D6）+ D5 的可测半边。
 ///
 /// ## 为什么这五条现在能写了
@@ -1529,12 +1608,24 @@ ktest!(KT_DISPLAY_SUBMIT, t_display_submit);
 /// - 把脏矩形换成整帧 ⇒ D6 红（字节数 = 4 000 000）。
 #[cfg(feature = "framebuffer")]
 fn t_display_submit_live() -> bool {
+    use crate::display::frame::Frame;
     use crate::display::submit;
     use crate::display::surface;
 
     // 先确保没有残留所有权（前面的用例可能失败在中途）。
     submit::force_release_for(0x7101, 1);
     submit::force_release_for(0x7102, 2);
+
+    // ADR-758：宿主在同一张图里检查三色带和 D2 绿块。其他用例可能
+    // 清过屏，t_fb_pattern 也可能排在本用例之后。先画背景，再走真实提交。
+    #[cfg(not(any(feature = "ps2-kbd", feature = "virtio-gpu")))]
+    if let Err(e) = Frame::output().and_then(|f| {
+        f.draw_test_pattern()?;
+        f.present_checked()
+    }) {
+        crate::log_fatal!("disp-live: D2 背景准备失败 {:?}", e);
+        return false;
+    }
 
     // ---- D1：未 ACQUIRE 时 present 必须回 Denied
     let (slot, gen) = match surface::create(64, 64, 0x01) {
@@ -1545,13 +1636,24 @@ fn t_display_submit_live() -> bool {
         }
     };
     let rect = [submit::DirtyRect { w: 64, h: 64, x: 0, y: 0 }];
-    let d1 = submit::present_rects(slot, gen, &rect) == Err(submit::PresentError::Denied);
+    let owner = (0x7101, 1);
+    let d1 = submit::present_rects(owner, slot, gen, &rect) == Err(submit::PresentError::Denied);
 
     // ---- ACQUIRE
-    let acq = submit::acquire(0x7101, 1).is_ok();
+    let acq = submit::acquire(owner.0, owner.1).is_ok();
+    let spans_ok = acq && match surface::create(1040, 64, 0x01) {
+        Ok((s, g)) => {
+            let checked = check_submit_spans(owner, s, g);
+            surface::destroy(s, g) && checked == Some(true)
+        }
+        Err(_) => false,
+    };
+    if !spans_ok {
+        crate::log_fatal!("disp-live: 跨段像素、持有者、世代或整批拒绝判据失败");
+    }
 
     // ---- D2 的内核侧半边：填色 + present 必须成功且搬了字节
-    let moved = submit::fill_surface_and_present(slot, gen, 0x00_FF_00);
+    let moved = submit::fill_surface_and_present(owner, slot, gen, 0x00_FF_00);
     let d2_kernel = matches!(moved, Ok(n) if n > 0);
 
     // ---- ADR-758 K1'：D2 绿块握手窗口 ----
@@ -1564,31 +1666,13 @@ fn t_display_submit_live() -> bool {
     if cfg!(feature = "ps2-kbd") {
         crate::log_info!("fb: D2 绿块就绪（ps2 档不等待，直接放行）");
     } else {
-        // 排空控制器残留字节，防启动遗留冒充放行（有界：最多 16 次）。
-        let mut drained = 0u32;
-        while drained < 16 && crate::bus::hw::inb(0x64) & 1 != 0 {
-            let _ = crate::bus::hw::inb(0x60);
-            drained += 1;
-        }
-        crate::log_info!("fb: D2 绿块就绪（宿主机截图后注入放行）");
-        // window_cycles(500) = ~500 个 tick 的周期上界，不依赖时钟标定；TSC 恒可用。
-        let deadline = crate::clock::window_cycles(500);
-        let t0 = crate::time::tsc::now();
-        let mut by_key = false;
-        loop {
-            if crate::bus::hw::inb(0x64) & 1 != 0 && crate::bus::hw::inb(0x60) == 0x1E {
-                by_key = true;
-                break;
-            }
-            if crate::time::tsc::now().wrapping_sub(t0) >= deadline {
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        let (by_key, cycles, drained) = capture_barrier(0x1e, || {
+            crate::log_info!("fb: D2 绿块就绪（宿主机截图后注入放行）");
+        });
         crate::log_info!(
             "fb: D2 放行 方式={} 周期={} 排空={}",
             if by_key { "key" } else { "timeout" },
-            crate::time::tsc::now().wrapping_sub(t0), drained
+            cycles, drained
         );
     }
 
@@ -1599,8 +1683,10 @@ fn t_display_submit_live() -> bool {
         Ok(n) => n,
         Err(_) => 0,
     };
-    let frame_bytes = 1280u64 * 800 * 4;
-    let d6 = moved_bytes > 0 && moved_bytes < frame_bytes / 10;
+    let d6 = crate::display::frame::Frame::output().is_ok_and(|f| {
+        let (w, h, _) = f.geom();
+        moved_bytes == 64 * 64 * 4 && moved_bytes < w * h * 4 / 10
+    });
 
     // ---- D3/D4：造一个**活 Term**，真调 `print_line`。
     //
@@ -1608,12 +1694,13 @@ fn t_display_submit_live() -> bool {
     // 那是"看门锁着"而不是"推门推不开"——闸写在别处（比如 `put_char` 而不是 `print_line`）
     // 它就绿得毫无意义。**ADR-365 §4 记过这条缺口，本轮补上。**
     use crate::display::fbcon::Term;
-    use crate::display::frame::Frame;
     let d3 = {
-        let f = match Frame::init() {
+        let f = match Frame::output() {
             Ok(f) => f,
             Err(_) => {
-                crate::log_fatal!("disp-live: 判据不成立 Frame::init 失败");
+                crate::log_fatal!("disp-live: 判据不成立 Frame::output 失败");
+                submit::force_release_for(owner.0, owner.1);
+                let _ = surface::destroy(slot, gen);
                 return false;
             }
         };
@@ -1631,9 +1718,10 @@ fn t_display_submit_live() -> bool {
                 // **第三道闸也要单独证**（ADR-367）：`scroll_up` 直接搬像素，
                 // 绕过 `put_char`，所以前两层拦住它不代表拦得住它。
                 let scroll_blocked = !t.scroll_up(&f);
-                let gated = painted == 0 && put_blocked && scroll_blocked;
+                let clear_blocked = !t.clear_viewport(&f);
+                let gated = painted == 0 && put_blocked && scroll_blocked && clear_blocked;
                 // RELEASE 之后再画一次，这一行**必须**画出去。
-                let rel_ok = submit::release(0x7101, 1).is_ok();
+                let rel_ok = submit::release(owner.0, owner.1).is_ok();
                 let painted_after = t.print_line(&f, 2, "D4 RELEASE OK");
                 // RELEASE 后 `scroll_up` 也必须恢复（它有自己的闸，不能只证 print_line）。
                 let scroll_after = t.scroll_up(&f);
@@ -1650,13 +1738,15 @@ fn t_display_submit_live() -> bool {
                 // 宿主机数非黑像素时信号最强。
                 let _ = t.print_line(&f, 0, "@@@@@@@@@@@@@@@@@@@@");
                 let _ = t.print_line(&f, 1, "####################");
-                f.present();
-                crate::log_info!("fb: D4 像素锚点就绪（宿主机可截第二张）");
+                let flushed = f.present_checked().is_ok();
+                if flushed {
+                    crate::log_info!("fb: D4 像素锚点就绪（宿主机可截第二张）");
+                }
                 crate::log_info!(
                     "disp-live: D3 ACQUIRE 期间 print_line={}格 put_char放行={} scroll_up放行={}（三道都必须拦住）；D4 RELEASE 后 print_line={}格（必须 >0）",
                     painted, !put_blocked, !scroll_blocked, painted_after
                 );
-                gated && resumed
+                gated && resumed && flushed
             }
             None => {
                 crate::log_fatal!("disp-live: 判据不成立 Term::new 失败（几何太小）");
@@ -1667,9 +1757,9 @@ fn t_display_submit_live() -> bool {
     // D3 与 D4 合成一格：两者共用同一个活 Term（造一次就够）。
     let d4 = d3;
 
-    let _ = surface::destroy(slot, gen);
-
-    let ok = d1 && acq && d2_kernel && d6 && d3 && d4;
+    submit::force_release_for(owner.0, owner.1);
+    let destroyed = surface::destroy(slot, gen);
+    let ok = d1 && acq && spans_ok && d2_kernel && d6 && d3 && d4 && destroyed;
     crate::log_info!(
         "disp-live: D1未持有拒={} ACQUIRE={} D2填色present={}(搬{}B) D6小于整帧1/10={} D3闸关={} D4归还后开={} ⇒ {}",
         d1, acq, d2_kernel, moved_bytes, d6, d3, d4, ok
@@ -1727,7 +1817,7 @@ fn t_g11_present_bytes() -> bool {
 
     let (p0, b0) = submit::counters();
     // 小矩形：16×16 ⇒ 字节数 = 16×16×4 = 1024。
-    let r = submit::present_rects(slot, _gen, &[submit::DirtyRect { x: 0, y: 0, w: 16, h: 16 }]);
+    let r = submit::present_rects((0x7001, 1), slot, _gen, &[submit::DirtyRect { x: 0, y: 0, w: 16, h: 16 }]);
     let (p1, b1) = submit::counters();
     let _ = submit::release(0x7001, 1);
     let _ = surface::destroy(slot, _gen);
@@ -1811,7 +1901,7 @@ fn t_g11_frame_budget() -> bool {
     // **ADR-525：先量一次「空提交」—— 它不脏任何行，
     // 所以它的耗时就是**固定开销本身**。这一步把开销拆成两块。
     let tb0 = crate::time::tsc::now();
-    let _ = submit::present_rects(slot, gen, &[]);
+    let _ = submit::present_rects((0x7001, 1), slot, gen, &[]);
     let tb1 = crate::time::tsc::now();
     let base_us = ((tb1.saturating_sub(tb0)) as u128 * 1_000_000u128 / cal.tsc_hz as u128) as u64;
     crate::log_info!("g11b: 空提交 ≈{}us（固定开销）", base_us);
@@ -1819,7 +1909,7 @@ fn t_g11_frame_budget() -> bool {
     for s in samples.iter_mut() {
         let n = s.0;
         let t0 = crate::time::tsc::now();
-        let rr = submit::present_rects(slot, gen, &[submit::DirtyRect { x: 0, y: 0, w: n, h: n }]);
+        let rr = submit::present_rects((0x7001, 1), slot, gen, &[submit::DirtyRect { x: 0, y: 0, w: n, h: n }]);
         let t1 = crate::time::tsc::now();
         if rr.is_err() {
             crate::log_fatal!("g11b: 判据不成立 present 失败 {:?}", rr);
@@ -1867,7 +1957,7 @@ fn t_g11_frame_budget() -> bool {
     // 判据：实测必须 < 预算。它当前不满足 —— 这是诚实的红。
     if us > BUDGET_US {
         crate::log_fatal!(
-            "g11b: 判据不成立 单帧 {}us > 预算 {}us（根因：Frame::init() 每次重新映射 4MB 显存）",
+            "g11b: 判据不成立 单帧 {}us > 预算 {}us（根因：Frame::output() 每次重新映射 4MB 显存）",
             us, BUDGET_US
         );
         return false;
@@ -1928,7 +2018,7 @@ fn t_g11_idle_writes() -> bool {
     // **一个矩形都不给 —— 这就是空闲。**
     let mut errors = 0u32;
     for _ in 0..8 {
-        if submit::present_rects(slot, gen, &[]).is_err() {
+        if submit::present_rects((0x7001, 1), slot, gen, &[]).is_err() {
             errors += 1;
         }
     }
@@ -2507,10 +2597,10 @@ fn t_glyph_reaches_screen() -> bool {
     use crate::display::fbcon;
     use crate::display::frame::Frame;
 
-    let f = match Frame::init() {
+    let f = match Frame::output() {
         Ok(f) => f,
         Err(e) => {
-            crate::log_fatal!("glyphscr: Frame::init 失败 {:?}", e);
+            crate::log_fatal!("glyphscr: Frame::output 失败 {:?}", e);
             return false;
         }
     };
@@ -2522,47 +2612,6 @@ fn t_glyph_reaches_screen() -> bool {
         }
     };
     let (ox, oy) = t.origin();
-
-    // **在第 0 行第 0 列画字**，然后数墨迹像素
-    let count_ink = |ch: Option<char>| -> u64 {
-        // 先清一块区域（用底色填）
-        let mut y = 0u64;
-        while y < 16 {
-            let mut x = 0u64;
-            while x < 32 {
-                let _ = f.put(ox + x, oy + y, 0x000C_0C0C);   // = fbcon::BG
-                x += 1;
-            }
-            y += 1;
-        }
-        if let Some(c) = ch {
-            let _ = t.put_char(&f, 0, 0, c);
-        }
-        // 数非黑像素
-        let mut n = 0u64;
-        let mut yy = 0u64;
-        while yy < 16 {
-            let mut xx = 0u64;
-            while xx < 32 {
-                if let Ok(c) = f.read_vram(ox + xx, oy + yy) {
-                    // **ADR-567：与底色比较，不是与黑比较。**
-                    //
-                    // 实测：`BG = 0x000C0C0C`。若用「非黑」做判据，
-                    // `put_char` 铺底时整块区域都变非黑 ⇒ 判据恒为真。
-                    if c & 0x00FF_FFFF != 0x000C_0C0C {
-                        n += 1;
-                    }
-                }
-                xx += 1;
-            }
-            yy += 1;
-        }
-        n
-    };
-
-    let blank = count_ink(None);
-    let ink_one = count_ink(Some('一'));
-    let ink_mid = count_ink(Some('中'));
 
     // **ADR-567：先看显示归属。**
     //
@@ -2583,6 +2632,47 @@ fn t_glyph_reaches_screen() -> bool {
         );
         return true;
     }
+
+    // **在第 0 行第 0 列画字**，然后数墨迹像素
+    let count_ink = |ch: Option<char>| -> Option<u64> {
+        // 先清一块区域（用底色填）
+        let mut y = 0u64;
+        while y < 16 {
+            let mut x = 0u64;
+            while x < 32 {
+                f.put(ox + x, oy + y, 0x000C_0C0C).ok()?;   // = fbcon::BG
+                x += 1;
+            }
+            y += 1;
+        }
+        if let Some(c) = ch {
+            let _ = t.put_char(&f, 0, 0, c);
+        }
+        f.present_checked().ok()?;
+        // 数非黑像素
+        let mut n = 0u64;
+        let mut yy = 0u64;
+        while yy < 16 {
+            let mut xx = 0u64;
+            while xx < 32 {
+                let c = f.read_vram(ox + xx, oy + yy).ok()?;
+                // ADR-567：比较实际底色，不能把非黑的背景计作墨迹。
+                if c & 0x00FF_FFFF != 0x000C_0C0C {
+                    n += 1;
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+        Some(n)
+    };
+
+    let (Some(blank), Some(ink_one), Some(ink_mid)) =
+        (count_ink(None), count_ink(Some('一')), count_ink(Some('中')))
+    else {
+        crate::log_fatal!("glyphscr: 提交或读回失败");
+        return false;
+    };
 
     // ① 不画字时必须没墨迹
     if blank != 0 {

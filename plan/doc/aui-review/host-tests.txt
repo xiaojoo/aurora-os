@@ -1,0 +1,28 @@
+aurora-os ecee4d84d3e2ee825898037ee9712b59fea37b51
+WSL Ubuntu | rustc 1.99.1 | cargo 1.99.1
+cargo test --offline --locked -p 'aui-*' --lib
+exit 0 | warnings present | per-library summary (times omitted)
+
+crate             passed  failed  ignored
+aui-app               11       0        0
+aui-calc              63       0        0
+aui-calendar          28       0        0
+aui-compositor        53       0        0
+aui-core             112       0        0
+aui-desktop          239       0        0
+aui-editor            35       0        0
+aui-host              26       0        0
+aui-ime               13       0        0
+aui-input             44       0        0
+aui-music             37       0        0
+aui-qalc              30       0        0
+aui-render            61       0        0
+aui-security          22       0        0
+aui-shell             32       0        0
+aui-store             22       0        0
+aui-text              68       0        0
+aui-widgets           94       0        0
+total                990       0        0
+
+python3 tools/aurora.py ktests
+118 registered in the default configuration. Registration only.

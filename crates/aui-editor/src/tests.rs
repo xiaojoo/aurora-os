@@ -8,6 +8,7 @@ use crate::highlight::{
     tokenize_line, HighlightState, Lang, Token, TOK_COMMENT, TOK_DOC, TOK_FUNCTION, TOK_KEYWORD,
     TOK_NUMBER, TOK_PROPERTY, TOK_STRING, TOK_TYPE,
 };
+use crate::SaveStatus;
 
 fn ed(s: &str) -> Editor {
     Editor::from_text(s)
@@ -303,7 +304,7 @@ fn save_point_and_dirty_flag() {
     assert!(!e.is_dirty());
     press_str(&mut e, "d");
     assert!(e.is_dirty());
-    assert!(e.handle_byte(0x13)); // Ctrl+S
+    e.mark_saved(); // 宿主确认当前内容已持久化
     assert!(!e.is_dirty());
     press_str(&mut e, "e");
     assert!(e.is_dirty());
@@ -311,6 +312,363 @@ fn save_point_and_dirty_flag() {
     assert!(!e.is_dirty()); // 撤回保存点，圆点应消失
     assert!(e.redo());
     assert!(e.is_dirty());
+}
+
+#[test]
+fn scratch_save_needs_host_confirmation() {
+    let mut e = ed("");
+    assert!(e.insert_str("note"));
+    for find in [false, true] {
+        if find {
+            e.open_find(false);
+        }
+        assert!(e.handle_byte(0x13));
+        assert!(e.is_dirty());
+        assert_eq!(e.notice, Some("草稿暂不能保存"));
+        assert_eq!(e.text(), "note");
+    }
+    e.mark_saved();
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn a_new_branch_cannot_reuse_a_saved_revision() {
+    let mut e = ed("");
+    assert!(e.insert_str("A"));
+    e.mark_saved();
+    assert!(e.undo());
+    assert!(e.redo());
+    assert!(!e.is_dirty());
+    assert!(e.undo());
+    assert!(e.insert_str("B"));
+    assert!(e.is_dirty());
+    assert!(!e.can_redo());
+    assert!(e.insert_str("C"));
+    assert!(e.undo());
+    assert_eq!(e.text(), "");
+    assert!(e.redo());
+    assert_eq!(e.text(), "BC");
+    assert!(e.is_dirty());
+}
+
+#[test]
+fn save_only_accepts_the_latest_request_once_for_the_same_revision() {
+    let mut e = ed("");
+    assert!(e.insert_str("文字"));
+    let old = e.begin_save().unwrap();
+    let delayed = e.begin_save().unwrap();
+    let current = e.begin_save().unwrap();
+    assert_eq!(e.save_text(old), None);
+    assert_eq!(e.finish_save(old, Some(old.bytes())), SaveStatus::Stale);
+    assert!(e.is_dirty());
+    assert_eq!(e.save_text(current), Some("文字"));
+    assert_eq!(e.finish_save(current, Some(current.bytes())), SaveStatus::Saved);
+    assert!(!e.is_dirty());
+    assert_eq!(e.save_text(current), None);
+    assert_eq!(e.finish_save(current, Some(current.bytes())), SaveStatus::Stale);
+    assert!(!e.is_dirty());
+    assert!(e.insert_str("稿"));
+    assert_eq!(e.finish_save(delayed, Some(delayed.bytes())), SaveStatus::Stale);
+    assert!(e.is_dirty());
+}
+
+#[test]
+fn save_rejects_a_late_receipt_on_an_equal_length_undo_branch() {
+    let mut e = ed("");
+    assert!(e.insert_str("甲"));
+    let old = e.begin_save().unwrap();
+    assert!(e.undo());
+    assert!(e.insert_str("乙"));
+    assert_eq!(e.text().len(), old.bytes());
+    assert_eq!(e.save_text(old), None);
+    assert_eq!(e.finish_save(old, Some(old.bytes())), SaveStatus::Stale);
+    assert_eq!(e.text(), "乙");
+    assert!(e.is_dirty());
+    assert!(e.undo());
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn save_distinguishes_documents_and_editors_at_the_same_revision_and_length() {
+    let mut e = ed("");
+    assert!(e.insert_str("甲"));
+    let previous = e.begin_save().unwrap();
+    e.load_text("");
+    assert!(e.insert_str("乙"));
+    let current = e.begin_save().unwrap();
+    let mut other = ed("");
+    assert!(other.insert_str("丙"));
+    let foreign = other.begin_save().unwrap();
+
+    // 三者都是文档首次编辑、首次保存，只有文档身份可以区分。
+    for ticket in [previous, foreign] {
+        assert_eq!(e.save_text(ticket), None);
+        assert_eq!(e.finish_save(ticket, Some(ticket.bytes())), SaveStatus::Stale);
+        assert!(e.is_dirty());
+        assert_eq!(e.save_text(current), Some("乙"));
+    }
+    assert_eq!(e.finish_save(current, Some(current.bytes())), SaveStatus::Saved);
+    assert!(!e.is_dirty());
+    assert!(other.is_dirty());
+    assert_eq!(other.save_text(foreign), Some("丙"));
+}
+
+#[test]
+fn save_rejects_inexact_byte_counts_and_consumes_failed_requests() {
+    let mut e = ed("");
+    assert!(e.insert_str("中"));
+    for count in [None, Some(0), Some(2), Some(4)] {
+        let ticket = e.begin_save().unwrap();
+        assert_eq!(ticket.bytes(), 3);
+        assert_eq!(e.finish_save(ticket, count), SaveStatus::Failed);
+        assert_eq!(e.finish_save(ticket, Some(3)), SaveStatus::Stale);
+        assert!(e.is_dirty());
+        assert_eq!(e.text(), "中");
+    }
+    assert!(e.undo());
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn save_empty_document_requires_explicit_zero_byte_confirmation() {
+    let mut e = ed("x");
+    assert!(e.backspace());
+    let failed = e.begin_save().unwrap();
+    assert_eq!(e.finish_save(failed, None), SaveStatus::Failed);
+    assert!(e.is_dirty());
+    let retry = e.begin_save().unwrap();
+    assert_eq!(e.save_text(retry), Some(""));
+    assert_eq!(retry.bytes(), 0);
+    assert_eq!(e.finish_save(retry, Some(0)), SaveStatus::Saved);
+    assert!(!e.is_dirty());
+    assert!(e.undo());
+    assert_eq!(e.text(), "x");
+    assert!(e.is_dirty());
+}
+
+// 除了错误提示，拒绝操作不能改动可观察状态，尤其不能提前丢弃重做分支。
+fn assert_rejected(e: &mut Editor, op: impl FnOnce(&mut Editor) -> bool, notice: &str) {
+    let text = e.text().to_owned();
+    let selection = e.selection();
+    let clip = e.clip.text().to_owned();
+    let history = (e.hist.rev, e.hist.saved_rev, e.hist.cursor, e.hist.len, e.hist.arena_used);
+    assert!(!op(e));
+    assert_eq!(e.text(), text);
+    assert_eq!(e.selection(), selection);
+    assert_eq!(e.clip.text(), clip);
+    assert_eq!(history, (e.hist.rev, e.hist.saved_rev, e.hist.cursor, e.hist.len, e.hist.arena_used));
+    assert!(e.notice.is_some_and(|msg| msg.contains(notice)), "{:?}", e.notice);
+}
+
+#[test]
+fn clipboard_limits_preserve_whole_selection_and_previous_clip() {
+    for text in ["x".repeat(511), "x".repeat(512), "x".repeat(509) + "中"] {
+        let mut e = ed(&text);
+        e.select_all();
+        assert!(e.cut());
+        assert_eq!(e.clip.text(), text);
+        assert_eq!(e.text(), "");
+        assert!(e.undo());
+        assert_eq!(e.text(), text);
+        assert!(e.redo());
+        assert!(e.paste());
+        assert_eq!(e.text(), text);
+    }
+    for text in ["x".repeat(513), "x".repeat(511) + "中", "x".repeat(2048), "x".repeat(2049)] {
+        let mut e = ed(&text);
+        e.clip.set("旧");
+        e.set_selection(text.len(), 0);
+        assert_rejected(&mut e, Editor::copy, "剪贴板");
+        assert_rejected(&mut e, Editor::cut, "剪贴板");
+        assert!(e.handle_byte(0x18)); // Ctrl+X 已处理，内容未修改
+        assert_eq!(e.text(), text);
+        assert_eq!(e.clip.text(), "旧");
+        assert_eq!(e.selected_text(), text);
+        assert!(!e.is_dirty());
+    }
+}
+
+#[test]
+fn history_limits_never_undo_an_old_edit_on_new_text() {
+    for bytes in [2048, 2049] {
+        let original = "x".repeat(bytes - 1) + "Z";
+        let mut e = ed(&original);
+        e.set_caret(0);
+        assert!(e.insert_str("A"));
+        let before = e.text().to_owned();
+        e.set_selection(0, bytes);
+        if bytes == 2048 {
+            assert!(e.delete_forward());
+            assert_eq!(e.text(), "Z");
+            assert!(e.undo());
+            assert_eq!(e.text(), before);
+            assert!(e.is_dirty());
+            assert!(e.redo());
+            assert_eq!(e.text(), "Z");
+        } else {
+            assert_rejected(&mut e, Editor::delete_forward, "撤销");
+            assert_rejected(&mut e, Editor::backspace, "撤销");
+            assert_rejected(&mut e, Editor::delete_line, "撤销");
+            assert_rejected(&mut e, Editor::cut, "剪贴板");
+            assert!(e.handle_ui_key(UI_DELETE));
+            assert_eq!(e.text(), before);
+            assert!(e.undo());
+            assert_eq!(e.text(), original);
+            assert!(!e.is_dirty());
+            assert!(e.redo());
+            assert_eq!(e.text(), before);
+        }
+    }
+}
+
+#[test]
+fn replacement_budgets_both_sides_before_discarding_redo() {
+    let text = "a".repeat(2046);
+    let mut e = ed(&text);
+    assert!(e.insert_char('Z'));
+    e.mark_saved();
+    assert!(e.undo());
+    e.select_all();
+    e.clip.set("中");
+    assert_rejected(&mut e, Editor::paste, "撤销");
+    assert_rejected(&mut e, |e| e.insert_str("中"), "撤销");
+    assert!(e.redo());
+    assert_eq!(e.text(), format!("{text}Z"));
+    assert!(!e.is_dirty());
+    e.set_selection(0, 2045);
+    assert!(e.paste());
+    assert_eq!(e.text(), "中aZ");
+    assert!(e.undo());
+    assert_eq!(e.text(), format!("{text}Z"));
+    assert!(!e.is_dirty());
+
+    let mut e = ed("");
+    assert_rejected(&mut e, |e| e.insert_str(&"x".repeat(2049)), "撤销");
+    assert!(e.insert_str(&"x".repeat(2048)));
+    assert!(e.undo());
+    assert_eq!(e.text(), "");
+}
+
+fn replace_setup(text: &str, query: &str, replacement: &str) -> Editor {
+    let mut e = ed(text);
+    e.open_find(true);
+    press_str(&mut e, query);
+    assert!(e.handle_byte(0x09));
+    press_str(&mut e, replacement);
+    e
+}
+
+#[test]
+fn replace_all_rejects_whole_group_on_each_capacity_limit() {
+    let mut e = replace_setup(&"x".repeat(97), "x", "y");
+    assert_rejected(&mut e, Editor::replace_all, "撤销");
+    let mut e = replace_setup(&"x".repeat(33), "x", &"z".repeat(62));
+    assert_rejected(&mut e, Editor::replace_all, "撤销");
+    let mut e = replace_setup(&("a".repeat(BUF_CAP - 3) + "xx"), "x", "xx");
+    assert_rejected(&mut e, Editor::replace_all, "上限");
+}
+
+#[test]
+fn group_undo_is_complete_across_history_compaction() {
+    let mut e = ed(&"x".repeat(96));
+    assert!(e.insert_str(&"a".repeat(1900)));
+    let before = e.text().to_owned();
+    e.mark_saved();
+    e.open_find(true);
+    press_str(&mut e, "x");
+    assert!(e.handle_byte(0x09));
+    press_str(&mut e, "YZ");
+    assert!(e.replace_all());
+    let after = "YZ".repeat(96) + &"a".repeat(1900);
+    assert_eq!(e.text(), after);
+    assert!(e.undo());
+    assert_eq!(e.text(), before);
+    assert!(!e.is_dirty());
+    assert!(e.redo());
+    assert_eq!(e.text(), after);
+    // 第 97 条挤掉旧组时，不能留下只有后半组可撤销的状态。
+    assert!(e.insert_char('!'));
+    assert!(e.undo());
+    assert_eq!(e.text(), after);
+    assert!(!e.can_undo());
+}
+
+#[test]
+fn multiline_commands_either_fit_as_a_group_or_leave_all_lines_alone() {
+    let mut e = ed(&("a".repeat(BUF_CAP - 6) + "\nb"));
+    e.select_all();
+    assert_rejected(&mut e, Editor::tab, "上限");
+    let mut e = ed(&" a\n".repeat(97));
+    e.select_all();
+    assert_rejected(&mut e, Editor::tab, "撤销");
+    assert_rejected(&mut e, Editor::outdent, "撤销");
+}
+
+#[test]
+fn only_changed_lines_consume_undo_slots_and_adjacent_groups_stay_separate() {
+    let original = "中\n".repeat(100) + "\tfirst\n   last";
+    let mut e = ed(&original);
+    e.set_selection(original.len(), 0);
+    let before = e.selection();
+    assert!(e.outdent());
+    let stripped = "中\n".repeat(100) + "first\nlast";
+    assert_eq!(e.text(), stripped);
+    assert_eq!(e.hist.len, 2);
+    e.mark_saved();
+    e.set_selection(stripped.len(), "中\n".len() * 100);
+    let selected = e.selection();
+    assert!(e.tab());
+    let indented = e.text().to_owned();
+    assert!(e.undo());
+    assert_eq!(e.text(), stripped);
+    assert_eq!(e.selection(), selected);
+    assert!(!e.is_dirty());
+    assert!(e.undo());
+    assert_eq!(e.text(), original);
+    assert_eq!(e.selection(), before);
+    assert!(e.redo() && e.redo());
+    assert_eq!(e.text(), indented);
+}
+
+#[test]
+fn replace_all_uses_original_word_boundaries_and_exact_arena_budget() {
+    let mut e = replace_setup("... 中 ..", ".", "x");
+    e.toggle_find_word();
+    assert_eq!(e.find.total, 5);
+    assert!(e.replace_all());
+    assert_eq!(e.text(), "xxx 中 xx");
+    assert!(e.undo());
+    assert_eq!(e.text(), "... 中 ..");
+    assert!(e.redo());
+    assert_eq!(e.text(), "xxx 中 xx");
+
+    let text = "X".repeat(32);
+    let mut e = replace_setup(&text, "x", &"y".repeat(63));
+    assert!(e.replace_all());
+    assert_eq!(e.hist.arena_used as usize, crate::HIST_ARENA);
+    assert!(e.undo());
+    assert_eq!(e.text(), text);
+    assert!(e.redo());
+    assert_eq!(e.text(), "y".repeat(32 * 63));
+}
+
+#[test]
+fn rejected_group_and_empty_paste_preserve_redo_and_notice() {
+    let original = "x".repeat(97);
+    let mut e = ed(&original);
+    assert!(e.insert_char('!'));
+    e.mark_saved();
+    assert!(e.undo());
+    e.open_find(true);
+    press_str(&mut e, "x\ty");
+    assert_rejected(&mut e, Editor::replace_all, "撤销");
+    e.close_find();
+    e.notice = Some("撤销历史容量不足");
+    assert!(!e.handle_byte(0x16));
+    assert_eq!(e.notice, Some("撤销历史容量不足"));
+    assert!(e.redo());
+    assert_eq!(e.text(), original + "!");
+    assert!(!e.is_dirty());
 }
 
 #[test]
@@ -368,6 +726,72 @@ fn find_prefills_selection_and_reports_no_match() {
 }
 
 #[test]
+fn text_input_keeps_typing_groups_and_individual_confirmations() {
+    let mut e = ed("");
+    press_str(&mut e, "ab");
+    assert!(e.commit_text("x"));
+    assert!(e.commit_text("y"));
+    press_str(&mut e, "cd");
+    assert_eq!(e.text(), "abxycd");
+    for expected in ["abxy", "abx", "ab", ""] {
+        assert!(e.undo());
+        assert_eq!(e.text(), expected);
+    }
+    assert!(!e.undo());
+    assert!(e.redo());
+    e.select_all();
+    assert!(e.commit_text("中e\u{301}"));
+    assert_eq!(e.text(), "中e\u{301}");
+    assert!(!e.redo());
+    assert!(e.undo());
+    assert_eq!(e.selected_text(), "ab");
+}
+
+#[test]
+fn text_input_checks_field_capacity_in_utf8_bytes_before_accepting() {
+    let mut e = ed("base");
+    e.open_find(true);
+    for replace in [false, true] {
+        if replace {
+            assert!(e.handle_byte(b'\t'));
+        }
+        press_str(&mut e, &"a".repeat(crate::FIND_CAP - 2));
+        let before = (e.find.query().to_owned(), e.find.replacement().to_owned());
+        assert_rejected(&mut e, |e| e.commit_text("时"), "过长");
+        assert_eq!((e.find.query(), e.find.replacement()), (before.0.as_str(), before.1.as_str()));
+        assert!(e.handle_byte(0x7f));
+        assert!(e.commit_text("时"));
+        let full = "a".repeat(crate::FIND_CAP - 3) + "时";
+        assert!(e.handle_byte(b'!')); // 拒绝写入，但仍要重绘错误提示。
+        assert_eq!(e.notice, Some("查找或替换内容过长"));
+        assert_eq!(e.find.query(), full);
+        if replace {
+            assert_eq!(e.find.replacement(), full);
+        } else {
+            assert_eq!(e.find.replacement(), "");
+        }
+    }
+    assert_eq!(e.text(), "base");
+    assert!(!e.undo());
+}
+
+#[test]
+fn text_input_rejection_preserves_the_redo_branch_and_read_only_page() {
+    let mut e = ed(&"a".repeat(crate::HIST_ARENA - 2));
+    assert!(e.handle_byte(b'!'));
+    assert!(e.undo());
+    e.select_all();
+    assert!(!e.commit_text(""));
+    assert_rejected(&mut e, |e| e.commit_text("是"), "撤销历史容量不足");
+    assert!(e.redo());
+    assert!(e.text().ends_with('!'));
+    e.load_paged_window("abc", 0, 0, true, 3, true);
+    assert_rejected(&mut e, |e| e.commit_text("是"), "只读");
+    assert!(!e.handle_byte(b'!'));
+    assert_eq!(e.text(), "abc");
+}
+
+#[test]
 fn find_typing_does_not_edit_document() {
     let mut e = ed("hello");
     e.open_find(false);
@@ -375,6 +799,23 @@ fn find_typing_does_not_edit_document() {
     assert_eq!(e.text(), "hello");
     assert_eq!(e.find.query(), "ll");
     assert_eq!(e.selected_text(), "ll");
+}
+
+#[test]
+fn replace_current_rechecks_the_match_after_undo() {
+    let mut e = ed("A");
+    assert!(e.select_all());
+    assert!(e.insert_str("B"));
+    e.open_find(true);
+    press_str(&mut e, "B\tC");
+    assert_eq!(e.selected_text(), "B");
+    assert!(e.undo());
+    assert_eq!(e.selected_text(), "A");
+    // 撤销恢复了相同位置的选区，但这里已经不是原来的匹配。
+    assert_rejected(&mut e, Editor::replace_current, "未找到匹配");
+    assert_eq!(e.find.current, None);
+    assert!(e.redo());
+    assert_eq!(e.text(), "B");
 }
 
 #[test]
@@ -465,7 +906,8 @@ fn scroll_and_cursor_visibility() {
 fn capacity_limit_is_reported_not_silently_dropped() {
     let mut e = ed(&"x".repeat(BUF_CAP));
     assert_eq!(e.cursor() as usize, BUF_CAP);
-    assert!(!e.handle_byte(b'y'));
+    assert!(!e.insert_char('y'));
+    assert!(e.handle_byte(b'y')); // 宿主需要刷新错误提示
     assert_eq!(e.byte_len(), BUF_CAP);
     assert!(e.notice.unwrap_or("").contains("上限"));
 }
@@ -665,4 +1107,67 @@ fn paged_mode_blocks_editing_find_and_supports_home_end() {
     ed.load_text("small");
     assert!(!ed.is_paged());
     assert_eq!(ed.text(), "small");
+}
+#[test]
+fn grapheme_editing_and_hit_testing_are_atomic() {
+    for cluster in ["中", "e\u{301}", "🇨🇳", "👩‍💻", "👩🏽‍💻", "क्ष", "\r\n"] {
+        let mut ed = Editor::from_text(cluster);
+        assert!(ed.backspace(), "{cluster:?}");
+        assert_eq!(ed.text(), "", "{cluster:?}");
+        assert!(ed.undo());
+        assert!(ed.move_char(false, true));
+        assert_eq!(ed.selected_text(), cluster);
+        ed.set_caret(cluster.len() - 1);
+        assert_eq!(ed.cursor(), 0);
+        assert!(ed.move_char(true, false));
+        assert_eq!(ed.cursor() as usize, cluster.len());
+        ed.set_caret(0);
+        assert!(ed.delete_forward());
+        assert_eq!(ed.text(), "");
+    }
+    let mut ed = Editor::from_text("e\u{301}👩‍💻\n🇨🇳a");
+    assert_eq!(ed.pos_at_col(0, 1), "e\u{301}".len());
+    ed.set_caret(1);
+    assert_eq!(ed.cursor(), 0);
+    ed.extend_to(7);
+    assert_eq!(ed.selected_text(), "e\u{301}");
+    ed.set_caret(3);
+    assert!(ed.move_vertical(1, false));
+    assert_eq!(ed.cursor_col(), 1);
+    assert_eq!(ed.cursor() as usize, ed.text().len() - 1);
+}
+
+#[test]
+fn joins_created_by_edits_keep_caret_valid_even_after_redo() {
+    let mut ed = Editor::from_text("\u{301}!");
+    ed.set_caret(0);
+    assert!(ed.insert_char('e'));
+    assert_eq!(ed.cursor(), 3);
+    assert!(ed.undo());
+    assert_eq!(ed.text(), "\u{301}!");
+    assert!(ed.redo());
+    assert_eq!(ed.cursor(), 3);
+    assert!(ed.backspace());
+    assert_eq!(ed.text(), "!");
+    let mut ed = Editor::from_text("🇨x🇳");
+    ed.set_caret(4);
+    assert!(ed.delete_forward());
+    assert_eq!(ed.cursor(), 8);
+    assert!(ed.undo());
+    assert_eq!(ed.text(), "🇨x🇳");
+}
+
+#[test]
+fn find_never_selects_or_replaces_half_a_grapheme() {
+    let mut ed = Editor::from_text("e\u{301}e");
+    ed.open_find(true);
+    ed.find.set_query("e");
+    assert!(ed.find_next());
+    assert_eq!(ed.find.current, Some((3, 4)));
+    assert_eq!(ed.find.total, 1);
+    assert!(ed.replace_all());
+    assert_eq!(ed.text(), "e\u{301}");
+    ed.find.set_query("e\u{301}");
+    assert!(ed.find.pop_char());
+    assert_eq!(ed.find.query(), "");
 }

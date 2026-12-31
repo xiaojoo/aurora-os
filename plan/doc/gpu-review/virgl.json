@@ -1,0 +1,47 @@
+{
+  "control": {
+    "qemu": {
+      "micro": 0,
+      "minor": 1,
+      "major": 11
+    },
+    "model": "virtio-gpu-pci",
+    "display": "none",
+    "pci": "1af4:1050",
+    "guest": "prelaunch",
+    "offered": "0000010130000002",
+    "selected": "0000000100000000",
+    "count": 0,
+    "capsets": [],
+    "reset": true
+  },
+  "gl": {
+    "qemu": {
+      "micro": 0,
+      "minor": 1,
+      "major": 11
+    },
+    "model": "virtio-gpu-gl-pci",
+    "display": "egl-headless",
+    "pci": "1af4:1050",
+    "guest": "prelaunch",
+    "offered": "0000010130000013",
+    "selected": "0000000100000001",
+    "count": 2,
+    "capsets": [
+      {
+        "id": 1,
+        "version": 1,
+        "bytes": 308,
+        "sha256": "4945ca55b3b2b11de1f09fb6487b8b0c782ec39fc5b9233ddbda06a56e63b943"
+      },
+      {
+        "id": 2,
+        "version": 2,
+        "bytes": 1408,
+        "sha256": "b0bcc6176d840bfd6a207da62cfb573a410094389bd528b96b0defd8a28b1610"
+      }
+    ],
+    "reset": true
+  }
+}

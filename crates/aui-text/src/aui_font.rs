@@ -7,8 +7,8 @@
 pub(crate) const FONT_BYTES: &[u8] = include_bytes!("../assets/aui_ui_font.bin");
 
 pub(crate) const ASCII_COUNT: usize = 95;
-pub(crate) const CP_COUNT: usize = 3811;
-pub(crate) const GLYPH_COUNT: usize = 3906;
+pub(crate) const CP_COUNT: usize = 3824;
+pub(crate) const GLYPH_COUNT: usize = 3919;
 pub(crate) const RECORD_SIZE: usize = 131;
 pub(crate) const CP_OFFSET: usize = 16;
-pub(crate) const WEIGHT_OFFSETS: [usize; 2] = [15260, 526946];
+pub(crate) const WEIGHT_OFFSETS: [usize; 2] = [15312, 528701];

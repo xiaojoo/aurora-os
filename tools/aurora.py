@@ -10,6 +10,7 @@
 
 判定分级（手册 §12.2 与 §12.3 R19 要求把“挂死”“没起来”“失败”分开）：
     33 通过 / 35 用例失败 / 37 启动信息不可信 / 39 异常致命
+    桌面交互及截图通过并由 QMP 正常退出 -> DESKTOP-OK(rc=0)，仅 run --gpu 的常驻桌面档
     33 但块内容与宿主机镜像对不上 -> CONTENT-MISMATCH（判据在核外，所以不并成 35）
     超时且串口有 boot-ok            -> HANG（判失败，但原因不同）
     超时且串口无 boot-ok            -> NOBOOT
@@ -915,10 +916,13 @@ def _do_build_rest(features: list[str]) -> Path:
 
 
 def do_image(features: list[str]) -> Path:
+    return _write_image(features, do_build(features).read_bytes())
+
+
+def _write_image(features: list[str], elf: bytes) -> Path:
     sys.path.insert(0, str(ROOT / "tools"))
     import esp_image  # noqa: E402
 
-    elf = do_build(features)
     # ESP 从 32 MiB 抬到 128 MiB（ADR-178 的连带）：容量基线扩到 32768 进程后，
     # handles 档的内核 ELF 从 11.6 MiB 涨到 43.9 MiB，32 MiB 的 ESP 装不下。
     # 不抬的表现不是「构建失败」，而是**内核被写进状态区**（esp_image 那条断言抓到的）。
@@ -954,7 +958,7 @@ echo --> DIAG DONE
         }),
         "boot": esp_image.Node("boot", children={
             # aurora-kernel 有 13 个字符，超出 8.3；镜像里用 aurora.bin
-            "aurora.bin": esp_image.Node("aurora.bin", data=elf.read_bytes()),
+            "aurora.bin": esp_image.Node("aurora.bin", data=elf),
             # s2-initrd 档的模块。放在 boot/ 下而不是 ESP 根：limine.conf 的 kernel_path
             # 已经用 boot():/boot/aurora.bin，模块跟它同目录最省事，也不给 FAT16 根目录
             # 多加条目（根目录条目数是有账的）。
@@ -976,7 +980,7 @@ echo --> DIAG DONE
 
     expect = {
         "/EFI/BOOT/BOOTX64.EFI": bootx.read_bytes(),
-        "/boot/aurora.bin": elf.read_bytes(),
+        "/boot/aurora.bin": elf,
         "/limine.conf": limine_conf(features),
     }
     if "s2-initrd" in feature_closure(features):
@@ -1008,8 +1012,9 @@ echo --> DIAG DONE
     import hashlib as _hl
     info = [
         f"variant={','.join(features) if features else 'normal'}",
-        f"elf_sha256={_hl.sha256(elf.read_bytes()).hexdigest()}",
-        f"elf_bytes={elf.stat().st_size}",
+        f"elf_sha256={_hl.sha256(elf).hexdigest()}",
+        f"elf_bytes={len(elf)}",
+        f"limine_sha256={_hl.sha256(expect['/limine.conf']).hexdigest()}",
         f"image_bytes={len(img)}",
         f"esp_entries={sorted(k for k in back if not k.endswith('/'))}",
     ]
@@ -1033,7 +1038,7 @@ SCRATCH_FEATURES = {
 }
 # §8.5：这些文件是"驱动"，只能通过 `driver.rs` 的句柄表碰硬件。新增驱动就加进这张表，
 # 于是它从第一天起就受 `check-driver-ctx` 约束（不加进来 = 没人管它，这条网关就会慢慢变假）。
-DRIVER_MODULES = ["driver/ahci.rs", "driver/virtio.rs", "driver/virtio_gpu/mod.rs", "driver/virtio_gpu/transport.rs", "driver/virtio_gpu/gpu_res.rs", "driver/virtio_gpu/cursor.rs", "driver/virtio_gpu/gpu_proto.rs"]
+DRIVER_MODULES = ["driver/ahci.rs", "driver/virtio.rs"]
 # 注意 `driver/mod.rs` **故意不在**上面：它就是 DriverCtx 自己的实现，
 # 按 ADR-030 决定 4 必须含 volatile 访问器。ADR-030 决定 3 的尺子自证
 # 原文就写着「把清单临时指向 driver.rs ⇒ 门禁报出裸访问 ⇒ 它能红」。
@@ -1072,10 +1077,6 @@ XHCI_FEATURES = {"xhci"}
 # 否则「能不能认出控制器」只能推导。ADR-163 分片 A-1…A-4，本片只做 A-1。
 # 默认不开 ⇒ 既有判定的启动参数逐字不变。
 HDA_FEATURES = {"hda"}
-# **ADR-904**：G0 GPU 测试档。virtio-gpu-pci（1af4:1050 class 0380）**没有 BAR0**，
-# 必须显式挂上；默认档不挂 ⇒ 既有判定的启动参数逐字不变。
-# `-vga none` 取消 QEMU 默认 std VGA，否则 t_gpu_probe 的 probe_first 会先撞上 1234:1111。
-GPU_FEATURES = {"virtio-gpu"}
 # NVMe 单独一块盘：命名空间大小由 `-device nvme` 的 drive= 决定，
 # 与 AHCI/virtio 的口/槽无关。复用会让「NVMe 容量对账」与别的盘混在一起。
 VBLK2_FEATURES = {"virtio-two-probe"}
@@ -1189,7 +1190,9 @@ AURORA_VERIFY = ROOT / "tools" / "aurorafs_image_verify.py"
 def feature_closure(features: list[str]) -> set[str]:
     manifest = tomllib.loads((ROOT / "kernel" / "Cargo.toml").read_text(encoding="utf-8"))
     graph = manifest["features"]
-    enabled = set(features)
+    # Cargo 也接受空白分隔与包名/特性。宿主探针必须看到同一组内核特性。
+    prefix = manifest["package"]["name"] + "/"
+    enabled = {name.removeprefix(prefix) for arg in features for name in arg.replace(",", " ").split()}
     pending = list(enabled)
     while pending:
         for dependency in graph.get(pending.pop(), []):
@@ -4279,25 +4282,23 @@ def initrd_host_witness(kind: str, log: str) -> list[str]:
         bad.append("串口里没有 boot-invalid ⇒ 坏 initrd 没有导致拒启（只是报了一句就继续跑）")
     return bad
 
-def ensure_image(features: list[str]) -> None:
+def ensure_image(features: list[str]) -> bytes:
     """镜像里装的到底是哪个产物，必须由指纹说，不能靠"我记得刚才造过"。
 
     实测踩过：`test` 跑完留下的是最后一个负样本变体，随后的 `run` 因为 IMAGE 还在
     就没重造，读到的是 `fault-shootdown-noack` 的 39 —— 一次代码改动被读成了一次故障。
 
-    先按当前源码构建（所以"改了没 build"不会变成"启动旧产物"），再比两件事：
-    镜像记录的变体名与请求一致、记录的 ELF sha256 与刚构建出来的 ELF 一致。
-    任一条不成立就重造镜像。
+    先按当前源码构建（所以"改了没 build"不会变成"启动旧产物"），再核对镜像：
+    镜像记录的变体名、ELF 和引导配置（含本轮命令行）都必须与请求一致。
+    任一条不成立就重造镜像。返回本次装盘或核对缓存时使用的 ELF 字节。
     """
     import hashlib as _hl
     global PKG_DIRTY, UPDATE_DIRTY
-    # 这里必须走 do_build 而不是 kernel_binary（BACKLOG §238 三那条缺陷的修复）。
-    # kernel_binary 只 cargo 构建内核，而"重造用户产物并刷新夹具"只挂在
-    # do_image → do_build 这条**被判过期才会走**的分支上 ⇒ 只改 user/* 时内核 ELF 不变、
-    # 镜像被判新鲜、夹具停在旧字节，`include_bytes!` 嵌进去的就是没人负责更新的那份
-    # （实测产出过一个"源码已还原、行为却没还原"的无效读数 run-958）。
-    # 一切 fresh 时 do_build 只是几次 cargo no-op（各约 0.02 s），代价远小于判据串了来路。
-    elf = do_build(features)
+    # 核对缓存前必须走 do_build，确保 user/* 改动已刷新 include_bytes! 夹具。
+    # 只构建内核会误用旧夹具（BACKLOG §238 三，run-958）。
+    # check 与 run 即使使用不同的 AURORA_BUILD，也可能共用 Cargo target。
+    # 只取一次快照，装盘、自检、运行摘要和崩溃留档都用这一份。
+    elf = do_build(features).read_bytes()
     update_hash = ""
     if "aurorafs" in feature_closure(features):
         sys.path.insert(0, str(ROOT / "tools"))
@@ -4312,7 +4313,8 @@ def ensure_image(features: list[str]) -> None:
             for line in info.read_text(encoding="utf-8").splitlines()
             if "=" in line
         )
-        fresh = rec.get("variant") == want_variant and rec.get("elf_sha256") == _hl.sha256(elf.read_bytes()).hexdigest()
+        fresh = rec.get("variant") == want_variant and rec.get("elf_sha256") == _hl.sha256(elf).hexdigest()
+        fresh = fresh and rec.get("limine_sha256") == _hl.sha256(limine_conf(features)).hexdigest()
         fresh = fresh and rec.get("update_record_sha256", "") == update_hash
     # 改包注入的寿命必须是一跑：包在引导镜像里，而镜像**不像 GPT 夹具那样每跑重造**。
     # 不强制重造的话下一跑会复用改过的盘 ⇒ 第二条注入读到的是第一条留下的坏魔数，
@@ -4324,13 +4326,14 @@ def ensure_image(features: list[str]) -> None:
         # 不强制重造的话下一跑会复用改过的盘 ⇒ 第二条注入读到的是第一条留下的坏字节。
         fresh = False
     if not fresh:
-        do_image(features)
-        # 实测（2026-12-19 本地 WSL grind OOM）：do_image 每次重造镜像留下约 300 MiB
+        _write_image(features, elf)
+        # 实测（2026-12-19 本地 WSL grind OOM）：_write_image 每次重造镜像留下约 300 MiB
         # 不可达环状垃圾，自动 GC 迟迟不收；5 路 do_test 各涨到 4.4 GiB 把 24 GiB 的
         # WSL 撑到 OOM。这里显式收一次：实测 RSS 984 MB → 76 MB，压低后稳定在 ~25 MB。
         gc.collect()
         PKG_DIRTY = False
         UPDATE_DIRTY = False
+    return elf
 
 
 def force_boot_state(failed: int, seq: int = 200) -> None:
@@ -4506,6 +4509,31 @@ def qmp_pmemsave(port: int, addr: int, size: int, path: Path) -> str:
 KBD_INJECT_CHAR = "a"
 
 
+def qmp_framebuffer_shots(port: int, serial: Path, d2: Path, d4: Path, calc: Path,
+                          stopped: Callable[[], bool], timeout: float) -> list[str]:
+    """ADR-365/368/500/758：链接器可把计算器排在显示用例之前，按实际就绪顺序取样。"""
+    pending = {
+        "fb: D2 绿块就绪": (d2, True),
+        "fb: D4 像素锚点就绪": (d4, False),
+        "auicalc: y2_red_kernel=": (calc, False),
+    }
+    notes: list[str] = []
+    deadline = time.monotonic() + timeout
+    while pending and not stopped() and time.monotonic() < deadline:
+        log = serial.read_text(encoding="utf-8", errors="replace") if serial.exists() else ""
+        ready = [(log.index(anchor), anchor) for anchor in pending if anchor in log]
+        if not ready:
+            time.sleep(0.01)
+            continue
+        _, anchor = min(ready)
+        path, release = pending.pop(anchor)
+        # 只有 D2 在等放行键。截图必须先于放行，每张图只能取一次。
+        notes.extend(qmp_inject_and_shoot(port, path, 0.0, inject_key=False,
+                                          release_after_shoot=release))
+    notes.extend(f"截屏取消：未取得就绪锚点 {anchor!r}" for anchor in pending)
+    return notes
+
+
 def qmp_inject_and_shoot(
     port: int,
     shoot_path: Path,
@@ -4585,7 +4613,7 @@ def qmp_inject_and_shoot(
     return out
 
 
-def qmp_screendump(port: int, path: Path) -> str:
+def qmp_screendump(port: int, path: Path, *, device: str | None = None, head: int = 0) -> str:
     """QMP `screendump`：把 QEMU 的显存截成 PPM（P6）写到宿主机。空串 = 成功。
 
     为什么是 PPM 而不是 PNG：`screendump` 原生输出 P6，解析它不需要 zlib/PIL，
@@ -4596,8 +4624,12 @@ def qmp_screendump(port: int, path: Path) -> str:
     import json
     import socket
 
-    req = {"execute": "screendump",
-           "arguments": {"filename": str(path).replace("\\", "/")}}
+    args = {"filename": str(path).replace("\\", "/")}
+    if device is not None:
+        args.update(device=device, head=head)
+    elif head:
+        return "QMP screendump 指定 head 时必须指定 device"
+    req = {"execute": "screendump", "arguments": args, "id": "screendump"}
     try:
         s = socket.create_connection(("127.0.0.1", port), timeout=10)
     except OSError as e:
@@ -4616,10 +4648,13 @@ def qmp_screendump(port: int, path: Path) -> str:
                 msg = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(msg, dict):
+                return "QMP screendump 应答格式错误"
             if "error" in msg:
                 return "screendump 被拒：" + json.dumps(msg["error"], ensure_ascii=False)
-            if msg.get("return") is not None:
-                return ""
+            # 异步事件可能先于能力协商回执到达。只认本次截图的空对象应答。
+            if msg.get("id") == req["id"]:
+                return "" if msg.get("return") == {} else "QMP screendump 应答格式错误"
     except OSError as e:
         return "QMP 读取中断：" + repr(e)
     finally:
@@ -4627,11 +4662,12 @@ def qmp_screendump(port: int, path: Path) -> str:
         s.close()
 
 
-def ppm_read(path: Path) -> tuple[int, int, bytes] | str:
+def ppm_read(path: Path, *, single_frame: bool = False) -> tuple[int, int, bytes] | str:
     """读 P6 PPM，返回 `(宽, 高, RGB 字节)`；失败返回成因字符串。
 
     P6 头是 `P6\n<w> <h>\n<maxval>\n`，但 QEMU 可能在中间夹注释（`#` 开头）。
     逐 token 读、跳过注释，比按固定行数切更稳——**显存截图的头格式不是我们定的**。
+    GPU 取证使用 single_frame，要求非空图像、有效分隔符和恰好一帧像素。
     """
     try:
         raw = path.read_bytes()
@@ -4639,6 +4675,8 @@ def ppm_read(path: Path) -> tuple[int, int, bytes] | str:
         return "读不到 " + path.name + "：" + repr(e)
     if not raw.startswith(b"P6"):
         return "不是 P6 PPM（头 " + repr(raw[:8]) + "）"
+    if single_frame and not raw[2:3].isspace():
+        return "PPM 魔数后缺少空白"
     i = 2
     toks: list[int] = []
     while len(toks) < 3 and i < len(raw):
@@ -4655,17 +4693,24 @@ def ppm_read(path: Path) -> tuple[int, int, bytes] | str:
             j += 1
         if j == i:
             return "PPM 头解析失败（偏移 " + str(i) + "）"
-        toks.append(int(raw[i:j]))
+        try:
+            toks.append(int(raw[i:j]))
+        except ValueError:
+            return "PPM 头数字过长"
         i = j
     if len(toks) < 3:
         return "PPM 头不完整"
     w, h, maxv = toks
+    if single_frame and (w == 0 or h == 0 or not raw[i:i + 1].isspace()):
+        return "PPM 尺寸或像素分隔符无效"
     i += 1  # 头与数据之间恰好一个空白
     if maxv != 255:
         return "maxval=" + str(maxv) + " 不是 255（只支持 8 位）"
     need = w * h * 3
     if len(raw) - i < need:
         return "像素数据不够：要 " + str(need) + "，实际 " + str(len(raw) - i)
+    if single_frame and len(raw) - i > need:
+        return f"PPM 单帧后多出 {len(raw) - i - need} 字节"
     return (w, h, raw[i:i + need])
 
 
@@ -5060,57 +5105,20 @@ def check_display_d4(ppm: tuple[int, int, bytes] | str) -> list[str]:
     return bad
 
 def check_auicalc_anchors(ppm: tuple[int, int, bytes] | str) -> list[str]:
-    """**ADR-758（替代 ADR-501 的死锚点）**：G8 宿主机侧对账 —— W14 合成终态上屏。
+    """ADR-758 的 G8 仍取 W14 终态。关窗后露出计算器图层，(60,60) 落在按键上。"""
+    from gpu_ring3 import check_auicalc_surface
 
-    ## 为什么不再验「计算器界面」
-
-    ADR-501 时代程序把 64x64 计算器 UI 呈现上屏；ADR-654/660/667 演进后，
-    UI 画在 240x320 表面里，六次合成的最后一次（W14）**合成到屏幕映射表面**：
-    先铺背景灰（把 UI 覆盖掉），再贴红窗，然后才有唯一一次 present。
-    **现行设计里计算器 UI 从未上屏**——旧锚点（蓝显示行/数字）锚定的是
-    ADR-667 落地那天起就不存在的状态（run-25984 逐像素证实：0/48 蓝、0 墨迹）。
-
-    ## 现在的判据对象：present→scanout 链路
-
-    W14 终态（设计常量独立算出，不读内核日志）：
-    - 表面区 (0,0)-(239,319)：背景灰 `(32,32,32)`；关窗块还回下层也是灰；
-    - 红窗 (28,28)-(59,59)：纯红 `(255,0,0)`（32x32 窗口挪到 (28,28) 后的位置）；
-    - 表面区之外：纯黑（present 只搬 240x320，屏幕其余部分没人画过）。
-
-    返回对账失败项（空 = 全对）。
-    """
-    bad: list[str] = []
     if isinstance(ppm, str):
         return ["screendump 取不到：" + ppm]
     w, h, px = ppm
     if w < 320 or h < 400:
         return [f"截屏几何 {w}x{h} 小于表面区 240x320 加余量"]
-
-    def at(x: int, y: int) -> tuple[int, int, int]:
+    bad = check_auicalc_surface(w, h, px)
+    # 继续检查普通 framebuffer 档的两个表面外锚点，小屏使用最靠近的有效坐标。
+    for x, y in ((300, 100), (min(640, w - 1), min(600, h - 1))):
         i = (y * w + x) * 3
-        return (px[i], px[i + 1], px[i + 2])
-
-    BG = (32, 32, 32)
-    RED = (255, 0, 0)
-    BLACK = (0, 0, 0)
-    want = [
-        ("表面底(1,1)灰", 1, 1, BG),
-        ("表面底(200,300)灰", 200, 300, BG),
-        ("关窗块(60,60)灰", 60, 60, BG),
-        ("红窗(40,40)红", 40, 40, RED),
-        ("表面外(300,100)黑", 300, 100, BLACK),
-        ("表面外(640,600)黑", 640, 600, BLACK),
-    ]
-    for name, x, y, exp in want:
-        got = at(x, y)
-        if got != exp:
-            bad.append(f"G8 {name} 像素 ({x},{y}) 是 {got}，期望 {exp}")
-
-    # **结构判据**：红窗必须是整块 32x32 纯红（只查单点会被局部碰巧蒙混）。
-    red = sum(1 for y in range(28, 60) for x in range(28, 60) if at(x, y) == RED)
-    if red < 1000:
-        bad.append(f"G8 红窗 (28..59)² 只有 {red}/1024 个纯红像素，期望 >=1000")
-
+        if px[i:i + 3] != bytes(3):
+            bad.append(f"G8 表面外 ({x},{y}) 是 #{px[i:i + 3].hex()}，期望黑色")
     return bad
 
 
@@ -6066,7 +6074,7 @@ def _prep_verdict(kind: str, msg: str) -> tuple[str, int, str]:
     return kind, NO_PREP_RC[kind], f"[fatal] 这一档没准备好（{kind}）：{msg}"
 
 
-def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None, accel: str | None = None, early_stop: Callable[[], bool] | None = None) -> tuple[str, int, str]:
+def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str = "", login_probe: bool = False, trace_events: str | None = None, accel: str | None = None, early_stop: Callable[[], bool] | None = None, *, gpu: str | None = None, gpu_cursor_oom: bool = False, gpu_spare_oom: bool = False, gpu_cursor_motion: bool = False, gpu_idle: bool = False, gpu_drag: bool = False) -> tuple[str, int, str]:
     use_accel = QEMU_ACCEL if accel is None else accel
     # 声明放在函数头：挂死取证要**这一跑的跑号**（读 RUN_SEQ），
     # 而 Python 要求 `global` 早于同一作用域里对这个名字的任何使用。
@@ -6078,6 +6086,51 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # **ADR-369**：S-C 命令历史的产品档探针也要走串口 socket（要注入 ESC 序列）。
     shell_hist = "shell-history-probe" in feature_closure(features)
     serial_rx = "serial-rx-probe" in features or login_probe or shell_hist
+    # G5 的 desktop-ui 经 live-iso 隐含 framebuffer 和 ps2-kbd，运行常驻桌面；
+    # framebuffer 组合档走内核显示提交用例，只有独立 G4 才等待双帧放行键。
+    gpu_output = bool(gpu) and {"virtio-gpu", "framebuffer"} <= enabled
+    gpu_desktop = gpu_output and "desktop-ui" in enabled
+    gpu_pair = "aui-pair-input" in enabled
+    if gpu_pair:
+        if not gpu_desktop:
+            sys.exit("双窗取证需要 --features aui-pair-input,virtio-gpu 或 aui-pair-input,gpu-async，并指定 --gpu")
+        if any((gpu_cursor_oom, gpu_spare_oom, gpu_cursor_motion, gpu_idle, gpu_drag)):
+            sys.exit("aui-pair-input 独占键鼠和扫描输出，不能与桌面专项探针同跑")
+    gpu_flips = gpu_desktop and "gpu-async" in enabled and gpu != "std-vga"
+    if gpu_spare_oom and (not gpu_flips or gpu != "virtio-vga"):
+        sys.exit("--gpu-spare-oom 仅用于 --features gpu-async --gpu virtio-vga")
+    if sum((gpu_cursor_oom, gpu_cursor_motion, gpu_idle, gpu_drag)) > 1:
+        sys.exit("--gpu-cursor-oom、--gpu-cursor-motion、--gpu-idle 和 --gpu-drag 只能选一项")
+    if "gpu-async" in enabled and (gpu_cursor_motion or gpu_idle or gpu_drag or gpu_cursor_oom):
+        sys.exit("--gpu-cursor-motion、--gpu-idle、--gpu-drag、--gpu-cursor-oom 依赖单扫描资源，不能用于 gpu-async")
+    if gpu_cursor_oom and (not gpu_desktop or gpu != "virtio-vga"):
+        sys.exit("--gpu-cursor-oom 仅用于 --features desktop-ui,virtio-gpu --gpu virtio-vga")
+    if (gpu_cursor_motion or gpu_idle or gpu_drag) and (not gpu_desktop or gpu not in ("virtio-vga", "virtio-gpu-pci")):
+        option = "--gpu-drag" if gpu_drag else "--gpu-idle" if gpu_idle else "--gpu-cursor-motion"
+        sys.exit(f"{option} 仅用于 desktop-ui,virtio-gpu 的 virtio-vga 或 virtio-gpu-pci 硬件光标档")
+    gpu_ring3 = gpu_output and "live-iso" not in enabled
+    gpu_scanout = "virtio-gpu" in enabled and not gpu_output and gpu not in (None, "std-vga")
+    gpu_scanout_trace = gpu_scanout and gpu in ("virtio-vga", "virtio-gpu-pci")
+    gpu_stress = False
+    if "aurora.gpu-stress" in os.environ.get("AURORA_EXTRA_CMDLINE", ""):
+        from gpu_scanout import stress_requested
+        try:
+            gpu_stress = stress_requested(skip_transfer="fault-gpu-skip-transfer" in enabled)
+        except ValueError as exc:
+            sys.exit(str(exc))
+        if gpu_stress and not gpu_scanout_trace:
+            sys.exit("aurora.gpu-stress 仅用于独立 virtio-gpu 的 virtio-vga 或 virtio-gpu-pci 档")
+    if "fault-gpu-skip-transfer" in enabled and not gpu_scanout:
+        sys.exit("fault-gpu-skip-transfer 只适用于独立双帧测试，需要 --gpu virtio-gpu-pci 或 virtio-vga")
+    if gpu:
+        from gpu_matrix import get_config
+        adapter = get_config(gpu)
+        if (serial_rx or ("ps2-kbd" in enabled and not gpu_desktop)
+                or ("framebuffer" in enabled and not gpu_output)):
+            sys.exit("--gpu 需要独占 QMP，与串口注入、键盘和 framebuffer 截图档分开运行")
+        extra_args = (extra + " " + os.environ.get("AURORA_QEMU_EXTRA", "")).split()
+        if any(arg.split("=", 1)[0] in ("-display", "-vga", "-qmp") for arg in extra_args):
+            sys.exit("--gpu 已负责 -display、-vga 和 -qmp，请移除重复参数")
     if serial_rx:
         rx_extra = (extra + " " + os.environ.get("AURORA_QEMU_EXTRA", "")).split()
         if int(os.environ.get("AURORA_QEMU_QMP") or 0) or any(
@@ -6111,7 +6164,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         global UPDATE_DIRTY
         UPDATE_DIRTY = True
     try:
-        ensure_image(features)
+        boot_elf = ensure_image(features)
     except SystemExit as e:
         # **ADR-719**：没编出来 ⇒ 记一行 NO-BUILD，让链继续跑完剩下的档。
         return _prep_verdict("NO-BUILD", str(e.code))
@@ -6246,7 +6299,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     #
     # 为什么是这个而不是 ramfb：`-device ramfb` 会让 OVMF 找不到启动盘
     # （`BdsDxe: No bootable option or device was found`，ADR-496 实测）；而 `-vnc` 不影响启动。
-    if "framebuffer" in set(features):
+    if (not gpu and "framebuffer" in features) or (gpu_output and gpu == "std-vga"):
         # 端口用**进程号派生**，避免并发或重跑时占用冲突。
         # VNC 端口基数 5900（标准）+ (pid % 60)。
         cmd += ["-vnc", f"127.0.0.1:{5900 + (os.getpid() % 60)}"]
@@ -6352,10 +6405,6 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         # `p2=`/`p3=` 给两个下游端口：判据要验「端口数读对了」，
         # 而 QEMU 默认 p2=4；显式写 2 让 MaxPorts 有一个可对账的期望值。
         cmd += ["-device", "qemu-xhci,id=xhci0,p2=2,p3=0"]
-    if GPU_FEATURES & set(features):
-        # ADR-904：G0 GPU 测试档只挂 virtio-gpu-pci（无 BAR0）；命令队列/2D 扫描在后续片接入。
-        # `-vga none` 必须同时写：否则 QEMU 默认还挂一台 std VGA，probe_first 先找到它。
-        cmd += ["-vga", "none", "-device", "virtio-gpu-pci,xres=1280,yres=800"]
     # 一次性实验用的附加参数（例如 `-device intel-iommu,intremap=on` 去真正解析 DMAR）。
     # 走环境变量而不是加一堆子命令开关：这类实验今天要做、明天可能就废，不该进判定链的默认路径。
     # ADR-143：网卡设备**无条件挂给 QEMU**（之前只有 virtio-net 档有。实测 a3-shell 档的 ping 找不到设备 ⇒ NoDevice）。设备在但没人 claim 对其它档无害。
@@ -6371,9 +6420,35 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 形参 `extra` 只给判定表里那一格用（M5-g③ 挂 `-d int`）；环境变量那条逃生口保留给手工实验。
     # 两者都按空白切分 ⇒ 路径里有空格会被切开。本机 build/ 下没有空格；哪天有，这里要改成传列表。
     extra_all = " ".join(x for x in (extra, os.environ.get("AURORA_QEMU_EXTRA", "").strip()) if x).strip()
+    if gpu:
+        if adapter.requires_gl:
+            pos = cmd.index("-display")
+            del cmd[pos:pos + 2]
+        if gpu_cursor_oom:
+            # 1280×800×4 = 4,096,000 B 可以创建，再加 64×64×4 B 的光标则超限。
+            cmd += ["-global", "virtio-vga.max_hostmem=4100000"]
+            print("   + GPU: cursor-oom max_hostmem=4100000")
+        if gpu_spare_oom:
+            # 足够首屏与光标（4,112,384 B），不足以再分配一个扫描资源。
+            cmd += ["-global", "virtio-vga.max_hostmem=4200000"]
+            print("   + GPU: spare-oom max_hostmem=4200000")
+        cmd.extend(adapter.qemu_args)
+        print("   + GPU:", " ".join(adapter.qemu_args))
     if extra_all:
         cmd += extra_all.split()
         print("   + QEMU 附加参数:", extra_all)
+    if gpu_desktop:
+        from gpu_desktop import desktop_trace_events
+        if gpu_idle:
+            cmd += ["-msg", "timestamp=on"]
+        events = desktop_trace_events(gpu, cursor_motion=gpu_cursor_motion, idle=gpu_idle, drag=gpu_drag)
+        if gpu_flips or (gpu_pair and gpu != "std-vga"):
+            from gpu_flip import FLIP_EVENTS
+            events.extend(FLIP_EVENTS)
+        trace_events = ",".join(filter(None, [trace_events, *events]))
+    if gpu_scanout_trace:
+        from gpu_scanout import STRESS_EVENTS
+        trace_events = ",".join(filter(None, [trace_events, *STRESS_EVENTS]))
     if trace_events:
         trace_log = BUILD / f"run-{RUN_SEQ + 1:03d}-trace.log"
         trace_log.unlink(missing_ok=True)
@@ -6384,6 +6459,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
         print("   + QEMU trace:", trace_log.name)
     # P2.5：只有设了开关才挂 QMP，且挂上之后超时**先取证再杀**
     qmp_port = int(os.environ.get("AURORA_QEMU_QMP") or 0)
+    if gpu and not qmp_port:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            qmp_port = sock.getsockname()[1]
     if qmp_port:
         cmd += ["-qmp", "tcp:127.0.0.1:" + str(qmp_port) + ",server=on,wait=off"]
         print("   + QMP 取证通道: 127.0.0.1:" + str(qmp_port))
@@ -6394,6 +6473,7 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 红因此无法归因（实测：同一条用例经矩阵与 `run` 两条路给出不同读数，日志里看不出差别）。
     print("   + QEMU 接线:", " ".join(x for x in cmd if x.startswith("-drive") or "qcow2" in x or x == "-M" or "q35" in x))
     rx_bad: list[str] = []
+    gpu_bad: list[str] = []
     if serial_rx:
         # **ADR-369**：只有真的 `serial-rx-probe` 才查那套相位账目。
         # `shell-history-probe` 只是借用同一个串口 socket 通道注入，不该背它的账。
@@ -6413,10 +6493,51 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             # `t_kbd_inject` 窗口内收不到按键 ⇒ 那一档**必红**（实测 `run-21984`）。
             # 这正是"档位判断用原始名字、编译判断用闭包"的分叉：两边看到的是两套特性。
             _closure = set(feature_closure(features))
-            _need_inject = bool({"ps2-kbd", "framebuffer", "virtio-gpu"} & _closure)
+            _need_inject = bool({"ps2-kbd", "framebuffer"} & _closure)
             _inject_thread = None
             _inject_notes: list[str] = []
-            if _need_inject:
+            if gpu:
+                from gpu_scanout import capture_adapter, capture_scanout
+                gpu_dir = BUILD / f"run-{RUN_SEQ + 1:03d}-gpu"
+                print("   + GPU 证据:", gpu_dir)
+                # Leave an error in place if the thread fails or never finishes.
+                gpu_bad.append("GPU 取证线程未完成")
+                def _gpu_worker():
+                    if gpu_pair:
+                        from gpu_desktop import quit_desktop
+                        from gpu_pair import capture_pair
+                        capture = capture_pair
+                    elif gpu_desktop:
+                        from gpu_desktop import capture_desktop, quit_desktop
+                        capture = capture_desktop
+                    elif gpu_ring3:
+                        from gpu_ring3 import capture_ring3
+                        capture = capture_ring3
+                    else:
+                        capture = capture_scanout if gpu_scanout else capture_adapter
+                    capture_args = {}
+                    if gpu_desktop:
+                        capture_args["trace_path"] = trace_log
+                        if gpu_pair:
+                            capture_args["async_flips"] = gpu_flips
+                        else:
+                            capture_args["cursor_oom"] = gpu_cursor_oom
+                    if gpu_cursor_motion:
+                        capture_args["cursor_motion"] = True
+                    if gpu_idle:
+                        capture_args["idle"] = True
+                    if gpu_drag:
+                        capture_args["drag"] = True
+                    errors = capture(qmp_port, SERIAL_LOG, gpu_dir, gpu, timeout,
+                                     lambda: proc.poll() is not None, **capture_args)
+                    if gpu_desktop:
+                        # live-iso 不写 debugexit，收齐证据后主动退出。只有 QMP
+                        # 确认 quit 且进程正常退出才算完成，绝不把超时当成功。
+                        errors.extend(quit_desktop(qmp_port))
+                    gpu_bad[:] = errors
+                _inject_thread = threading.Thread(target=_gpu_worker, name="qmp-gpu", daemon=True)
+                _inject_thread.start()
+            elif _need_inject:
                 _shoot.unlink(missing_ok=True)
                 _shoot_d4 = BUILD / "qmp-shot-d4.ppm"
                 _shoot_d4.unlink(missing_ok=True)
@@ -6429,50 +6550,10 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                         # 避免按键在 t_ps2_kbd_decode 排空字符环之前就被送进去。
                         _inject_notes.extend(qmp_inject_and_shoot(
                             qmp_port, _shoot, 2.5, SERIAL_LOG, "next t_kbd_inject"))
-                    elif "virtio-gpu" in _closure:
-                        # ADR-907（M4）：virtio-gpu 2D scanout 的宿主机对账图。
-                        # 锚点在 t_virtio_gpu_scanout 打完四象限+中心图案之后，
-                        # 内核侧随后停留 1.2 s 等这张 screendump 拍完。
-                        _shoot_gpu = BUILD / "qmp-shot-gpu.ppm"
-                        _shoot_gpu.unlink(missing_ok=True)
-                        _inject_notes.extend(qmp_inject_and_shoot(
-                            qmp_port, _shoot_gpu, 0.0, SERIAL_LOG,
-                            "virtio-gpu(scanout): 扫描锚点就绪", inject_key=False))
                     elif "framebuffer" in _closure:
-                        # **ADR-364**：显示对账等就绪锚点，不用固定延迟。
-                        #
-                        # 原来这里走 `qmp_inject_and_shoot(qmp_port, _shoot, 2.5)` ——
-                        # 2.5 秒时内核还没跑到 `t_fb_pattern`（实测约 10 秒），
-                        # 截到的是"还没画"的黑屏，于是 `check_fb_pattern` 恒红。
-                        # ADR-358 把那个红误判成"OVMF GOP 缓冲 ≠ vga.vram 地址不同"，
-                        # 而实测 `-vga std` 下两者**是同一块** `0x80000000`。
-                        #
-                        # **ADR-758 T2/K1'**：第一张图改锚「D2 绿块就绪」并握手放行——
-                        # 图案锚点时刻绿块还没 present（它在下一个用例里），D2 判据
-                        # 曾靠 2.5s 重截的漂移画面碰运气。现在内核打锚点后**等这张图
-                        # 拍完的放行键**才清屏，截图严格先于清屏。「fb: 图案就绪」原行
-                        # 保留，仍是 ADR-684 组合档注入的锚点。
-                        _inject_notes.extend(qmp_inject_and_shoot(
-                            qmp_port, _shoot, 0.0, SERIAL_LOG, "fb: D2 绿块就绪",
-                            inject_key=False, release_after_shoot=True))
-                        # **ADR-368**：D4 的像素证据要**第二张**图。
-                        #
-                        # 第一张拍的是 `t_fb_pattern` 的三色条（D2 的仪器）；
-                        # 第二张拍的是 `t_display_submit_live` 在 RELEASE 之后
-                        # 清黑屏 + 写两行 `@`/`#` 的结果 —— 屏幕上除了那两行什么都没有，
-                        # 所以"有非黑像素"就等价于"RELEASE 后 fbcon 真的能画"。
-                        #
-                        # 两张图分开存，不覆盖：第一张的判据还在用。
-                        _inject_notes.extend(qmp_inject_and_shoot(
-                            qmp_port, _shoot_d4, 0.0, SERIAL_LOG,
-                            "fb: D4 像素锚点就绪", inject_key=False))                        # **ADR-500：G8 的锚点要第三张图。**
-                        #
-                        # 实测（ADR-498）：`check_auicalc_anchors` 之前用的是第一张（`t_fb_pattern`），
-                        # 而那时 **auicalc 还没跑** —— 它的锚点根本不在图里。
-                        # 实测：auicalc 跑起来后截图，(2,2)=纯绿、(12,2)=纯红、(2,20)=深灰，三点全对。
-                        _inject_notes.extend(qmp_inject_and_shoot(
-                            qmp_port, _shoot_aui, 0.0, SERIAL_LOG,
-                            "auicalc: y2_red_kernel=", inject_key=False))
+                        _inject_notes.extend(qmp_framebuffer_shots(
+                            qmp_port, SERIAL_LOG, _shoot, _shoot_d4, _shoot_aui,
+                            lambda: proc.poll() is not None, timeout))
                     # **ADR-682：两个档同时开时，上面三次截图都是 `inject_key=False`**
                     # ⇒ `t_kbd_inject` 的窗口内没有按键 ⇒ 它在这个组合档**必红**。
                     # 所以额外注入一次 —— **只在同时带 `framebuffer` 时**：这个块的锚点
@@ -6499,8 +6580,9 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
                 _inject_thread = _th.Thread(target=_worker, name="qmp-inject", daemon=True)
                 _inject_thread.start()
             try:
-                proc.communicate(timeout=timeout)
+                out, err = proc.communicate(timeout=timeout)
                 rc = proc.returncode
+                r = subprocess.CompletedProcess(cmd, rc, out, err)
             except subprocess.TimeoutExpired:
                 # 取证要在 kill **之前**：进程一死，内存就没了，那张表再也读不回来。
                 early = SERIAL_LOG.read_text(encoding="utf-8", errors="replace") if SERIAL_LOG.exists() else ""
@@ -6578,16 +6660,12 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 没有这个字段，“按 rip 查函数”就只能猜（ADR-749 就是这么卡住的）。
     # 写在**旁边一个 .sha256 小文件**，不往串口里插（串口字节数是另一把尺子的读数，
     # 不该被这件事改动）。
-    _elf = next((ROOT / "target" / TARGET / k / "aurora-kernel"
-                 for k in ("debug", "release")
-                 if (ROOT / "target" / TARGET / k / "aurora-kernel").exists()), None)
-    if _elf is not None:
-        try:
-            (BUILD / f"run-{RUN_SEQ:03d}.sha256").write_text(
-                f"{hashlib.sha256(_elf.read_bytes()).hexdigest()}  {_elf.name}\n",
-                encoding="utf-8")
-        except OSError:
-            pass   # 留档失败不该把一跑的判定回车带掉
+    boot_sha = hashlib.sha256(boot_elf).hexdigest()
+    try:
+        (BUILD / f"run-{RUN_SEQ:03d}.sha256").write_text(
+            f"{boot_sha}  aurora-kernel\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"   运行摘要留存失败（不影响判定）：{exc!r}")
     print(f"   串口留档: {keep.name}")
     # §480：**先看内核自己写的退出码，再看 QEMU 进程的退出码。**
     #
@@ -6657,6 +6735,53 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
             verdict = "CONTENT-MISMATCH"
             for b in bad:
                 print("    内容对账:", b)
+    if gpu_desktop:
+        if gpu_pair:
+            from gpu_pair import check_pair_log
+            gpu_bad.extend(check_pair_log(log, gpu, async_flips=gpu_flips))
+        else:
+            from gpu_desktop import check_desktop_log
+            gpu_bad.extend(check_desktop_log(log, gpu, cursor_oom=gpu_cursor_oom))
+        if gpu_flips and not gpu_pair:
+            from gpu_flip import check_flip_trace
+            try:
+                flips, rects = check_flip_trace(trace_log.read_text(encoding="ascii"), spare_oom=gpu_spare_oom)
+                print(f"    GPU 扫描输出: flips={flips} rects={rects} spare_oom={gpu_spare_oom}")
+            except (OSError, ValueError) as exc:
+                gpu_bad.append(f"GPU flip trace failed: {exc}")
+        if gpu_cursor_oom:
+            # QEMU 退出后再查完整 trace，包含最后一张截图至 quit 之间的事件。
+            from gpu_desktop import check_cursor_fallback
+            try:
+                check_cursor_fallback(trace_log)
+            except (OSError, ValueError) as exc:
+                gpu_bad.append(f"GPU cursor fallback trace failed: {exc}")
+        if rc == 0:
+            verdict = "CONTENT-MISMATCH" if gpu_bad else "DESKTOP-OK"
+        elif rc == 33:
+            gpu_bad.append("常驻桌面意外走了内核测试退出路径")
+    elif gpu_ring3:
+        from gpu_ring3 import check_ring3_log
+        gpu_bad.extend(check_ring3_log(log, gpu))
+    elif gpu_scanout:
+        from gpu_scanout import check_scanout_log, check_scanout_trace
+        skip_transfer = "fault-gpu-skip-transfer" in enabled
+        gpu_bad.extend(check_scanout_log(log, skip_transfer=skip_transfer))
+        if gpu_scanout_trace:
+            try:
+                trace = trace_log.read_text(encoding="ascii")
+                gpu_bad.extend(check_scanout_trace(trace, stress=gpu_stress, skip_transfer=skip_transfer))
+            except (OSError, UnicodeError) as exc:
+                mode = "stress" if gpu_stress else "scanout"
+                gpu_bad.append(f"GPU {mode} trace failed: {exc}")
+    elif gpu == "std-vga" and "virtio-gpu" in enabled and not gpu_output:
+        if "gpu: fallback=serial reason=no-device" not in log:
+            gpu_bad.append("未观察到无 VirtIO GPU 的串口回退")
+    if gpu_bad:
+        for problem in gpu_bad:
+            print("    GPU 对账:", problem)
+        if verdict == "PASS":
+            verdict = "CONTENT-MISMATCH"
     if KDUMP_FEATURES & set(features) and "vmcore write complete" in log:
         capture_bad, capture_facts = validate_capture(CAPTURE_IMG, log)
         if capture_bad:
@@ -6711,18 +6836,14 @@ def do_run(features: list[str], timeout: int, extra: str = "", host_fault: str =
     # 为什么值得加：追片 29 那次 `#DF` 时，`537045a8469c` 那份现场被后续重编译覆盖，
     # 结果「12 跑才复现一次」的崩溃再也追不回去——符号化要高精度地址就得读那一份的
     # `.symtab`，而它只在当次二进制里。判红时把现场留下来，比再跑几十次便宜得多。
-    if verdict != "PASS":
+    if verdict not in ("PASS", "DESKTOP-OK"):
         try:
-            import hashlib as _h
-            _src = kernel_path(features)
-            if _src.exists():
-                _bytes = _src.read_bytes()
-                _sha = _h.sha256(_bytes).hexdigest()[:12]
-                _elf_dst = BUILD / f"crash-{_sha}.elf"
-                if not _elf_dst.exists():
-                    _elf_dst.write_bytes(_bytes)
-                (BUILD / f"crash-{_sha}.log").write_text(log, encoding="utf-8")
-                print(f"   崩溃现场已留存：{_elf_dst.name} 与 crash-{_sha}.log")
+            _sha = boot_sha[:12]
+            _elf_dst = BUILD / f"crash-{_sha}.elf"
+            if not _elf_dst.exists():
+                _elf_dst.write_bytes(boot_elf)
+            (BUILD / f"crash-{_sha}.log").write_text(log, encoding="utf-8")
+            print(f"   崩溃现场已留存：{_elf_dst.name} 与 crash-{_sha}.log")
         except OSError as _e:
             # 留不下现场不该改变判定：它是量具的旁路，不是判据。
             print(f"   现场留存失败（不影响判定）：{_e!r}")
@@ -14988,12 +15109,7 @@ def do_test(timeout: int) -> int:
     for x in _ds_bad:
         print("    D2 对账:", x)
     fb_bad = fb_bad + _ds_bad + _d4_bad
-    # **ADR-488**：G8 的宿主机侧 —— 从 PPM 里独立取样验证计算器的两个锚点。
-    #
-    # 程序自己报的是 `pxA=0xff00ff00` / `pxB=0xffff0000`（见 `.slots`）。
-    # **这里不读那些槽**，而是按屏幕几何自己算采样点。
-    # 若抄程序的坐标，两边同时错就都绿了。
-    # **ADR-500：用第三张图**（auicalc 跑着时拍的）。
+    # ADR-500/758：第三张截图独立核对 W14 合成结果，不读程序自报的像素。
     _ppm_aui = ppm_read(BUILD / "qmp-shot-aui.ppm")
     _aui_bad = check_auicalc_anchors(_ppm_aui)
     for x in _aui_bad:
@@ -16952,6 +17068,22 @@ def main() -> int:
             # 第 38/39 行那两条宿主机侧注入要能脱离判定链单独复现：`run --features fat32-exec
             # --host-fault fault-fat32-exec-byte` 必须与链里那一跑是同一个证人。只给 `run`——
             # 别的子命令收下这个参数却不读它，就是"看着开了其实没开"那种绿。
+            from gpu_matrix import BY_NAME
+            p.add_argument("--gpu-drag", action="store_true",
+                           help="核对 VirtIO 桌面拖窗的局部刷新、区外像素与独立全量重绘（建议 KVM）")
+            p.add_argument("--gpu-idle", action="store_true",
+                           help="测量 VirtIO 桌面周期刷新流量，要求静止区间零上传、零刷新，与光标测试互斥（建议 KVM）")
+            p.add_argument("--gpu-cursor-motion", action="store_true",
+                           help="测量 VirtIO 桌面的四次硬件指针移动，要求区间内零上传、零刷新（建议 KVM）")
+            p.add_argument("--gpu-spare-oom", action="store_true",
+                           help="限制 virtio-vga 显存，验证 gpu-async 备用扫描资源创建失败后同步输出")
+            p.add_argument("--gpu-cursor-oom", action="store_true",
+                           help="限制 virtio-vga 显存，验证 desktop-ui 的硬件光标分配失败后软件指针仍可交互")
+            p.add_argument("--gpu", choices=tuple(BY_NAME),
+                           help="指定一张显卡并核对 PCI；配合 --features virtio-gpu 验证双帧显示，"
+                                "配合 --features framebuffer,virtio-gpu 验证 Ring 3 提交，"
+                                "配合 --features desktop-ui,virtio-gpu 验证桌面交互并退出，"
+                                "配合 --features aui-pair-input,gpu-async 验证双窗输入与缓冲回执")
             p.add_argument("--host-fault", default="",
                            choices=["", *sorted(FAT_HOST_FAULTS), *sorted(DEEP_HOST_FAULTS),
                                     *sorted(GPT_HOST_FAULTS), *sorted(PKG_HOST_FAULTS), *sorted(UPDATE_HOST_FAULTS),
@@ -16973,7 +17105,10 @@ def main() -> int:
         do_image(feats)
         return 0
     if a.cmd == "run":
-        v, rc, log = do_run(feats, a.timeout, host_fault=a.host_fault)
+        v, rc, log = do_run(feats, a.timeout, host_fault=a.host_fault, gpu=a.gpu,
+                            gpu_cursor_oom=a.gpu_cursor_oom, gpu_spare_oom=a.gpu_spare_oom,
+                            gpu_cursor_motion=a.gpu_cursor_motion,
+                            gpu_idle=a.gpu_idle, gpu_drag=a.gpu_drag)
         if a.host_fault in GPT_HOST_FAULTS:
             if gpt_host_witness(a.host_fault, log):
                 v = "CONTENT-MISMATCH"
@@ -16988,7 +17123,7 @@ def main() -> int:
                 v = "CONTENT-MISMATCH"
         elif a.host_fault and fat_host_witness(a.host_fault, log):
             v = "CONTENT-MISMATCH"
-        return 0 if v == "PASS" else 1
+        return 0 if v in ("PASS", "DESKTOP-OK") else 1
     if a.cmd == "release":
         return do_release(a.timeout)
     if a.cmd == "test":

@@ -7,6 +7,7 @@
 //! - [`doc`]：固定容量 UTF-8 文档模型、逻辑行、行列换算；
 //! - [`selection`]：锚点选区；
 //! - [`history`]：固定容量逆操作撤销/重做（连续输入合并、分组）；
+//! - [`save`]：校验宿主的保存请求和回执；
 //! - [`clipboard`]：进程内固定容量剪贴板；
 //! - [`find`]：查找/替换状态与匹配计数（含 Match Case / Whole Word 选项）；
 //! - [`highlight`]：多语言语法高亮词法器（固定容量 token，不分配）；
@@ -33,9 +34,12 @@ pub mod clipboard;
 pub mod doc;
 pub mod editor;
 pub mod find;
+mod grapheme;
+mod grapheme_data;
 pub mod highlight;
 pub mod history;
 pub mod paged;
+pub mod save;
 pub mod selection;
 
 pub use clipboard::{Clip, CLIP_CAP};
@@ -45,9 +49,11 @@ pub use editor::{
     UI_PAGE_UP, UI_RIGHT, UI_SHIFT, UI_UP,
 };
 pub use find::{FindOptions, FindState, FIND_CAP};
+pub use grapheme::graphemes;
 pub use highlight::{HighlightState, Lang, Token};
 pub use history::{HIST_ARENA, UNDO_CAP};
 pub use paged::{PageRequest, PagedState, MAX_OPEN_BYTES};
+pub use save::{SaveStatus, SaveTicket};
 pub use selection::Selection;
 
 #[cfg(test)]

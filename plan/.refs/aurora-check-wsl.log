@@ -1,0 +1,88 @@
+total_sectors=67064 bytes=34336768 clusters=66000 sectors_per_fat=516 data_start=1064 root_cluster=2 fsinfo=1 backup=6
+band_by_clusters=Fat32 struct_is_fat32=true
+sha256=188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a827e9c84206a1c
+root_entries_bytes=128 docs_entries_bytes=608
+file SMALL.BIN size=100 fnv=0xf275ebb2a87c0581
+file NESTED.TXT size=64 fnv=0xd566cf2b16e464e5
+file LONG.TXT size=48 fnv=0x3b63138631e0fd45
+file GONE.BIN size=33 fnv=0xdf3e70d63460b77b
+NESTED.TXT first=65600 hi=1 lo=64
+lfn_checksum(AURORA~1TXT)=0x8d
+readback: clusters=66000 band=Fat32 struct_fat32=True NESTED first=65600 hi=1 长名='AuroraLongDocument.txt' lfn=2条 校验和=0x8d
+total_sectors=67064 bytes=34336768 clusters=66000 sectors_per_fat=516 data_start=1064 root_cluster=2 fsinfo=1 backup=6
+band_by_clusters=Fat32 struct_is_fat32=true
+sha256=188439830af785f747c4ba12c9c48c19470f5e406c502b0c5a827e9c84206a1c
+root_entries_bytes=128 docs_entries_bytes=608
+file SMALL.BIN size=100 fnv=0xf275ebb2a87c0581
+file NESTED.TXT size=64 fnv=0xd566cf2b16e464e5
+file LONG.TXT size=48 fnv=0x3b63138631e0fd45
+file GONE.BIN size=33 fnv=0xdf3e70d63460b77b
+NESTED.TXT first=65600 hi=1 lo=64
+lfn_checksum(AURORA~1TXT)=0x8d
+readback: clusters=66000 band=Fat32 struct_fat32=True NESTED first=65600 hi=1 长名='AuroraLongDocument.txt' lfn=2条 校验和=0x8d
+   Compiling host-initramfs v0.1.0 (/mnt/h/plan/aurora-os/crates/host-initramfs)
+   Compiling host-tcp v0.1.0 (/mnt/h/plan/aurora-os/crates/host-tcp)
+   Compiling aurora-kernel v0.0.0 (/mnt/h/plan/aurora-os/kernel)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.82s
+[ ok ] check-lints-wired
+[ ok ] check-subprocess-encoding
+[ ok ] check-doc-counts
+[ ok ] check-doc-w-rows
+[ ok ] check-assembly-fresh
+[ ok ] check-rw-manifest
+[ ok ] check-unsafe
+[ ok ] check-crates
+[ ok ] check-module-interfaces
+[ ok ] check-vector-table
+[ ok ] check-interface-change
+[ ok ] check-driver-ctx
+[ ok ] check-state-window
+[ ok ] check-tuf-layout
+[ ok ] check-rotation-isolation
+[ ok ] check-tuf-seed-tool
+[ ok ] check-fbcon-clear-presents
+[ ok ] check-virtio-pattern
++ /usr/bin/python3 /mnt/h/plan/aurora-os/tools/make_fat32_deep.py /tmp/tmpj_dpon5h.img
++ /usr/bin/python3 /mnt/h/plan/aurora-os/tools/make_fat32_deep.py /tmp/tmp4256utd2.img
+[ ok ] check-fat32-ports
+[ ok ] check-net-pattern
+[ ok ] check-sha-primitives
+[ ok ] check-sig-anchor
+[ ok ] check-pkg-manifest
+[ ok ] check-sbom
+[ ok ] check-matrix-wiring
+[ ok ] check-verdict
+[ ok ] check-syscall-abi-arms
+[ ok ] check-capacity-baseline
+[ ok ] check-ktest-anchors
+[ ok ] check-ui-widgets
+[ ok ] check-glyph-coverage
+[ ok ] check-glyph-assets
+[ ok ] check-asset-orphans
+[ ok ] check-a11y-coverage
+[ ok ] check-rect-cmd-pairing
+[ ok ] check-survey-counts
+[ ok ] check-kernel-build
+[ ok ] check-baseline-packages
+[ ok ] check-doc-numbers
+[ ok ] check-fs-open-atomic
+[ ok ] check-aurorafs-format
+[ ok ] check-perf-compare
+[FAIL] check-sbom-formats
+        sbom.spdx.json 与当前 sbom.json 不一致（重新生成并提交）
+        sbom.cdx.json 与当前 sbom.json 不一致（重新生成并提交）
+[ ok ] check-syzkaller-desc
+[FAIL] check-nofloat
+        未提供内核镜像路径
+[FAIL] check-nofloat-exempt
+        未提供内核镜像路径
+[ ok ] check-release-evidence
+[ ok ] check-hardware-bringup
+[ ok ] check-known-limitations-fresh
+[ ok ] check-ktest-frame-baseline
+[ ok ] check-ktest-drained-predicate
+[ ok ] check-probe-exit
+[ ok ] check-tcp-wiring
+[ ok ] check-service-budget
+[ ok ] check-remote-admin-auth
+[ ok ] check-fatal-in-pass

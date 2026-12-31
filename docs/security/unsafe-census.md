@@ -45,7 +45,9 @@
 > 对账：725+4+6+2=737、U5 253+12=265。
 > **2026-12-29（ADR-903 S2.4 续：每进程 cwd 与 BusyBox 文本/归档工具）**：`user/runtime` +2 U5（`getcwd` 128 / `chdir` 129 的 `syscall_abi` 调用块；`buf` 与 `path` 指针来自调用方切片，safe 封装先核非空/长度上限，生命周期到调用返回，ring3 上下文）。总计 749→751（U5 275→277）。
 > 对账：749+2=751、U5 275+2=277。
-总计 751 处。U1 163 · U2 177 · U3 2 · U4 77 · U5 277 · U6 55
+> **2026-12-30（G5 统一显示输出）**：`display/submit` 移除两处 U2。提交路径由 `surface::read_span` 在表锁内分段调用 `MmioWindow::read32`，测试填色由 `fill_surface_and_present` 逐页调用 `MmioWindow::write_each`。总计 751→749（U2 177→175）。
+
+总计 749 处。U1 163 · U2 175 · U3 2 · U4 77 · U5 277 · U6 55
 
 > **2026-12-18（修复㉕㉖，ADR-079 补记六）：`instructions` 4 → 5（U1 146 → 147），总计 666 → 667。**
 > 新增 `rdtsc`：只读时间戳计数器（`nomem` + `preserves_flags`，不标 readonly/pure——TSC 每次读都不同）。
@@ -970,13 +972,6 @@ ktest 序列里写；中断上下文在建表/撤表门口被 `WrongContext` 挡
 |---|---|---|
 | U2 | 96 | `unsafe { core::ptr::write_volatile((hhdm + pa + i as u64) as *mut u8, 0) };` |
 
-### display/submit
-
-| 类别 | 行 | 形状 |
-|---|---|---|
-| U2 | 289 | `let v = unsafe { core::ptr::read_volatile((hhdm + pa) as *const u32) };` |
-| U2 | 224 | `unsafe { core::ptr::write_volatile((hhdm + pa + off as u64) as *mut u32, px) };` |
-
 ### ktests/display/mod
 
 | 类别 | 行 | 形状 |
@@ -1238,7 +1233,7 @@ ISR/越界/未页对齐指针。`core::ptr::write_bytes` 清零复用槽位与�
 | U4 | 3244 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.stack_lo == 0 { return None;` |
 | U4 | 3261 | `let t = unsafe { &(*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)] }; if t.kstack_hi == 0 { return None;` |
 | U4 | 3273 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].state } }` |
-| U2 | 3295 | `unsafe { core::ptr::write_volatile((f as usize + 10 * 8) as *mut u64, arg) }; true }` |
+| U2 | 3815 | `write_blocked_register` 持 RUNQ 写停驻用户帧内的一个 u64。按创建首帧的字段序号写启动参数 rdi，或为尚未运行且收到 SIGKILL 的线程写跳板地址 rip。 |
 | U4 | 3306 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].user } }` |
 | U4 | 3318 | `unsafe { (*RQ[cpu_of(i)].data.get()).tasks[slot_of(i)].resident } }` |
 | U4 | 3367 | `let s = unsafe { (*RQ[cpu].data.get()).tasks[slot_of(gi)].as_slot }; if s == NO_ASPACE { None` |

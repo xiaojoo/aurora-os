@@ -1,0 +1,9 @@
+before  189/189 PASS(33)  e2b56cf3c512c4db8a57c9b825e42eb897e249ede23b77b8edfc3f68977a4c63  19 frames + pattern/D2/D4/G8 OK
+shots-1  189/189 PASS(33)  658668100a4c3a39835d2944920d2e38910839826dad2a6d287c6d3c81f2216a  25 frames + pattern/D2/D4/G8 OK
+deferred  188/189 FAIL(35)  07c29f226541a94cb1f62c2978a594e3dfc431f1cf080c733ba77ef4f8857b2e  t_surface_map  拒绝期间覆盖在途批次或丢失后续损伤
+target  188/189 FAIL(35)  40b90f9eb1fc5dc2178d0ff570580f395c14887e6da3e7976c55d4407d92ebab  t_surface_map  双窗逐像素对账  aui-retry: pending mismatch (0,0) got=0x0 expected=0x172330
+confirm  188/189 FAIL(35)  bfcfc895d0f763560cdedff830379b76c0004fab60d3d72e4a2c7898411ad155  t_surface_map  拒绝期间当前帧或排队票据变化
+snapshot  188/189 FAIL(35)  8038045744ffb4e235e08d19ea410976ac49b1f14eea7f040a554059b5b14da2  t_surface_map  放弃重试后未回到 B 基线
+abandon  188/189 FAIL(35)  af44d6a0ec5d386754c404543f479c7ae04a46e6aa6ca222763c0afb8accba6d  t_surface_map  放弃重试后路由残留或误提交
+restored  189/189 PASS(33)  8043d6f794d8cf64d0a4dace87ca3f63c2c3286bd1a73be0a94b47f85993245f  25 frames + pattern/D2/D4/G8 OK
+shots-2  189/189 PASS(33)  8043d6f794d8cf64d0a4dace87ca3f63c2c3286bd1a73be0a94b47f85993245f  25 frames + pattern/D2/D4/G8 OK

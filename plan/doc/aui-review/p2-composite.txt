@@ -1,0 +1,12 @@
+shots-1  EXCLUDED  image=19516975f33e  run=3645b1a41154
+shots-2  189/189  PASS(33)  37103ef4edcb1f17d7fd9e9fcf1b8882d8472e0bf64b13bddd6dbed1191eb6ae  slow=1/200  8 frames + pattern/D2/D4/G8 OK
+shots-3  188/189  FAIL(35)  37103ef4edcb1f17d7fd9e9fcf1b8882d8472e0bf64b13bddd6dbed1191eb6ae  t_cross_cpu_wait  slow=29/200  8 frames + pattern/D2/D4/G8 OK
+shots-4  189/189  PASS(33)  37103ef4edcb1f17d7fd9e9fcf1b8882d8472e0bf64b13bddd6dbed1191eb6ae  slow=0/200  8 frames + pattern/D2/D4/G8 OK
+shots-5  189/189  PASS(33)  37103ef4edcb1f17d7fd9e9fcf1b8882d8472e0bf64b13bddd6dbed1191eb6ae  slow=1/200  8 frames + pattern/D2/D4/G8 OK
+shots-6  189/189  PASS(33)  37103ef4edcb1f17d7fd9e9fcf1b8882d8472e0bf64b13bddd6dbed1191eb6ae  slow=0/200  8 frames + pattern/D2/D4/G8 OK
+focus  188/189  FAIL(35)  60cdb5d288391a67ba50676516beddc26a2ed97b52e64ec801947886447bf5a6  t_surface_map  双窗切焦或置顶
+grab  187/189  FAIL(35)  6813d5c29f89e45feeaaa90a2e0a4d86d67c2be93bdf88db4111eff01b9f2a07  t_signal_roundtrip  t_surface_map  双窗拖动抓取或抬起
+grab-repeat  188/189  FAIL(35)  6813d5c29f89e45feeaaa90a2e0a4d86d67c2be93bdf88db4111eff01b9f2a07  t_surface_map  双窗拖动抓取或抬起
+stale  188/189  FAIL(35)  5ed9dd1852ba7d916180b1d0195bd0d79b221eefcc4811ad357c09f51cb10fa9  t_surface_map  绘图进程回收  EXCLUDED before replay
+stale-repeat  188/189  FAIL(35)  5ed9dd1852ba7d916180b1d0195bd0d79b221eefcc4811ad357c09f51cb10fa9  t_surface_map  双窗逐像素对账  aui-pair: hold mismatch (20,20) got=0xce343a expected=0xeebe42
+restored  189/189  PASS(33)  06a1a44386d9f9b116f2c6a4aa1dfd88899ea66085b8e584ff05e51183469e6e

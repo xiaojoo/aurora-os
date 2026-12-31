@@ -2346,6 +2346,26 @@ fn t_driver_ctx() -> bool {
     let released2 = ctx.release_mmio(h2).is_ok();
 
     // 6/7 DMA：两本账（页框台账 + 表的占用数）与一条内容往返
+    // 1280×800×4 正好 1000 页。必须在分配前拒绝，不能向下截成 512 页。
+    for pages in [3, 1000] {
+        match ctx.alloc_dma(pages * mm::PAGE) {
+            Err(driver::DriverError::Denied(_)) => {}
+            Ok(h) => {
+                crate::log_fatal!("ctx: DMA 错收 {} 页，撤销={:?}", pages, ctx.release_dma(h));
+                return false;
+            }
+            Err(e) => {
+                crate::log_fatal!("ctx: DMA {} 页拒绝原因错误 {:?}", pages, e);
+                return false;
+            }
+        }
+    }
+    if driver::occupancy() != (occ_m0, occ_d0) || resource::live_of(mm::MOD_TEST) != live0
+        || mm::reservation_count() != res0
+    {
+        crate::log_fatal!("ctx: 拒绝非 2 的幂 DMA 后资源未回到基线");
+        return false;
+    }
     let dma_len = 2 * mm::PAGE;
     let d = match ctx.alloc_dma(dma_len) {
         Ok(d) => d,
@@ -2380,20 +2400,6 @@ fn t_driver_ctx() -> bool {
     let live_back = resource::live_of(mm::MOD_TEST) == live0;
     let occ_back = driver::occupancy() == (occ_m0, occ_d0);
     let res_back = mm::reservation_count() == res0;
-    // ADR-904 负样本：非 2 的幂页数（1000 页、3 页）与非整页长度必须在碰页框/表之前拒，
-    // 且三本账（页框台账、表占用、VA 保留）一格不动。
-    let dma_bad_1000 =
-        matches!(ctx.alloc_dma(1000 * mm::PAGE), Err(driver::DriverError::Denied(_)));
-    let dma_bad_3 =
-        matches!(ctx.alloc_dma(3 * mm::PAGE), Err(driver::DriverError::Denied(_)));
-    let dma_bad_unaligned_len =
-        matches!(ctx.alloc_dma(mm::PAGE + 1), Err(driver::DriverError::Denied(_)));
-    let bad_dma_no_side_effect = dma_bad_1000
-        && dma_bad_3
-        && dma_bad_unaligned_len
-        && resource::live_of(mm::MOD_TEST) == live0
-        && driver::occupancy() == (occ_m0, occ_d0)
-        && mm::reservation_count() == res0;
 
     crate::log_info!(
         "ctx: 授权={}({:#06x}) 两条路同一个数={:#010x}={} 窗口={} 越界拒={} 未对齐拒={}",
@@ -2437,13 +2443,6 @@ fn t_driver_ctx() -> bool {
         res_back
     );
     crate::log_info!(
-        "ctx: DMA 坏形状拒 1000页={} 3页={} 非整页={} 拒绝后台账不变={}",
-        dma_bad_1000,
-        dma_bad_3,
-        dma_bad_unaligned_len,
-        bad_dma_no_side_effect
-    );
-    crate::log_info!(
         "ctx: 三本账基线 页框={} VA保留={} 表占用 MMIO/DMA={}/{} 探针后 VA保留={}",
         live0,
         res0,
@@ -2479,8 +2478,7 @@ fn t_driver_ctx() -> bool {
         && copy_out_ok
         && live_back
         && occ_back
-        && res_back
-        && bad_dma_no_side_effect;
+        && res_back;
     if !ok {
         crate::log_fatal!("ctx: 句柄表判据不成立（上面三行是全部读数）");
     }

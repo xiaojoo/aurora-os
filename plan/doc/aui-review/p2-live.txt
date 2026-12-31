@@ -1,0 +1,19 @@
+pilot  189/189 PASS(33)  3dd590e4202271e618f63ca612546f5a6390fdc985c4c55b8be27111614b3bee  EXCLUDED only 6 stale tickets before reuse
+shots-1  189/189 PASS(33)  407e1cdcd97030e9563d7afd43caa18a5aff302f2d31311c8677ce0a226879af  36 frames + pattern/D2/D4/G8 OK
+cut  188/189 FAIL(35)  42f7e468ee8b0306c288b7acc719351d303344c54f9b22b5debfda75468bdd5d  t_surface_map  after=split64  窗口服务未停在指定像素  resources=10/10
+tail  188/189 FAIL(35)  ea4f5819b97d3ab0402c627885cfd17c34e0fb1d317d4aef336f128a7d5d1674  t_surface_map  after=sealed  窗口服务未形成拼接帧  resources=10/10
+leak  187/189 FAIL(35)  7657d9cecade1536e481ae6bc9d180163e57d8b178181a9014544abf451a3e60  t_surface_map  after=sealed  窗口服务误提交拼接帧  resources=10/10  EXCLUDED extra t_signal_roundtrip (SIGCHLD)
+leak-repeat  188/189 FAIL(35)  7657d9cecade1536e481ae6bc9d180163e57d8b178181a9014544abf451a3e60  t_surface_map  after=sealed  窗口服务误提交拼接帧  resources=10/10
+overlay  188/189 FAIL(35)  14c56c9f8ec036917e19eee3dd1ef6477151b8513f99bfd19574c8082b832227  t_surface_map  after=start  双窗服务目标合成错误  resources=10/10
+pending  188/189 FAIL(35)  1e8b09c8e4813d6a38f1fc2d768fffe49dab1dea517b7597a1975a2d162c0703  t_surface_map  after=duo-live  双窗服务提交次数或字节  resources=10/10
+confirm-a  188/189 FAIL(35)  a8768d544dc4df9ba0a610ba378c409458e63f6c85cd20fa07daa0ccab6b4380  t_surface_map  after=duo-first  ticket=A.confirm1  双窗 A 旧确认被接受  resources=10/10
+confirm-b1  188/189 FAIL(35)  4388ad0dcdec1e4437ecd7e7d04f88e8f370e7375de61fe3edd521a72c3339fc  t_surface_map  after=duo-first  ticket=B.confirm1  双窗 B 旧确认被接受  resources=10/10
+confirm-a2  188/189 FAIL(35)  4e669fd89808e6081a5f9639e5d42df76050ea6bd3d0cc3c89de1eb491b7d84f  t_surface_map  after=duo-second  ticket=A.confirm2  双窗 A 旧确认被接受  resources=10/10
+confirm-b  188/189 FAIL(35)  86dfd7ea650d4f3f24a6a88f21a0a386155d273f06cdde083246e0313e0bb9b4  t_surface_map  after=duo-second  ticket=B.confirm2  双窗 B 旧确认被接受  resources=10/10
+release-a  188/189 FAIL(35)  f6006470d7dc09b86b65b27427addeb30b9c6989774c1e9cb90926446cb2e97c  t_surface_map  after=duo-second  ticket=A.release1  双窗 A 旧释放被接受  resources=10/10
+release-b  188/189 FAIL(35)  d03c30ebd930d08c4ee0680a64fcb03ac5c2fd653015b7b2c675d8367aec8de1  t_surface_map  after=duo-second  ticket=B.release1  双窗 B 旧释放被接受  resources=10/10
+inflight-a  188/189 FAIL(35)  bc1cc2bba9dda0d312c27b33415b439ce6a7781d7faf1ee49bf2fea3f26047f8  t_surface_map  after=duo-reuse  ticket=A.release2  双窗 A 在途旧释放被接受  resources=10/10
+inflight  188/189 FAIL(35)  989d31cc95b534d855939cf175ad9ca7adb09947ed96091fe34962c504d7b11f  t_surface_map  after=duo-reuse  ticket=B.release2  双窗 B 在途旧释放被接受  resources=10/10
+restored  189/189 PASS(33)  cb4a4033bc16ce8bcff89548a0ba7c473de2e74daea41c9f12019a67134fa2c5  36 frames + pattern/D2/D4/G8 OK
+shots-2  189/189 PASS(33)  cb4a4033bc16ce8bcff89548a0ba7c473de2e74daea41c9f12019a67134fa2c5  36 frames + pattern/D2/D4/G8 OK
+framebuffer  189/189 PASS(33)  182af0577b033e08a0e5f1667d270024985554573c97b024d8809a9dfad8bcee  separate build, no service replay

@@ -2445,8 +2445,8 @@ fn sys_display_present(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     use crate::capability::handle;
     use crate::display::{submit, surface};
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    // ① 必须先 ACQUIRE。
-    if !submit::gfx_owns_display() {
+    // ① 当前任务必须是 ACQUIRE 的持有者，不能借用别人的 ACQUIRE。
+    if !submit::owns_display(owner) {
         return E_DENIED;
     }
     // ② 表面句柄（要 RIGHT_READ：PRESENT 是读表面）。
@@ -2479,7 +2479,7 @@ fn sys_display_present(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     if surface::info(id.0, id.1).is_none() {
         return E_BAD_HANDLE;
     }
-    match submit::present_rects(id.0, id.1, &rects[..count]) {
+    match submit::present_rects(owner, id.0, id.1, &rects[..count]) {
         Ok(bytes) => bytes,
         Err(submit::PresentError::Denied) => E_DENIED,
         Err(submit::PresentError::TooMany) => E_TOO_LONG,
@@ -2571,43 +2571,7 @@ fn sys_vmo_write(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     done as u64
 }
 
-/// 14：把 VMO 铺进某个 AS 的用户半区。**ADR-075 决策 6 的兼容扩展形**（`ABI_MINOR` 6 → 7）：
-///
-/// | 寄存器 | 扩展后语义 | 传旧值时 |
-/// | --- | --- | --- |
-/// | `rdi` | VMO 句柄 | 不变 |
-/// | `rsi` | flags 位图：bit0 可写、bit1 可执行 | `0`⇒`USER_R`、`1`⇒`USER_RW`，与 P4b 逐字相同 |
-/// | `rdx` | AS 句柄（`ObjRef::ASpace`） | `0` = 调用者自己的 AS（今天 = 内核那份，即 `aspace_map_self`） |
-/// | `r10` | 请求的用户 VA | `0` = 内核从动态区发（P4b 的行为） |
-///
-/// 三条不许打折：①W+X 在**构造期**失败（`PageFlags::new` ⇒ `WxViolation` ⇒ `-1`），
-/// 所以这一刀虽然开始给 X，仍然给不出 RWX；②请求的 VA **要么原样拿到、要么明确拒绝**，
-/// 绝不静默改地址——这是"ELF 的 `p_vaddr` 搬不动"与"两个主人不能同信一段 VA"的交点；
-/// ③失败路径必须把刚登记的 VA 保留还回去，否则动态区被失败调用吃光。
-/// 映射挂进当前任务的资源袋 ⇒ 任务退出时由 `release_owned` 在锁外 drop（清叶子 + 还参考 + 放手 VA）。
-#[cfg(feature = "handles")]
-/// 同上：分派器不该替每个号背自己的缓冲（`sys_file_read` 的落盘块、`sys_process_start` 的
-/// StartupInfo 页、`sys_object_wait` 的等待格……）。整批内联时它的序言峰值实测 10,584 字节，
-/// 逐号拆开后降到只剩分派本身。
-#[inline(never)]
-/// 把一块**表面**铺进一个 AS（ADR-352 §2.6）。返回**每 16 页一块**的映射列表。
-///
-/// ## 为什么返回 Vec 而不是一个 `AspaceMapping`
-///
-/// `AspaceMapping` 内嵌 `frames: [u64; MAX_AS_MAP_PAGES=16]`，**表达不了 64 页的段**。
-/// 而表面按段记（每段 ≤ `SEG_PAGES=64` 页）。所以一条表面要拆成多个 ≤16 页的块，
-/// 每块一个 `AspaceMapping`，**全部**进资源袋——这样每一块都由它自己的 Drop 解映射，
-/// 不存在"前 15 段泄漏"。
-///
-/// **代价**：一块 1000 页的表面 = ceil(1000/16) = **63 块**，即 63 个 `AspaceMapping`，
-/// 而 `OwnedSet` 的容量是 `MAX_OWNED=24` ⇒ **装不下**。这条是硬限制，
-/// 已写进 ADR-352 未决 6：表面映射要真正可用，必须先解决"资源袋装不下 63 项"。
-/// 本片**明确拒绝**超过 `MAX_OWNED` 的表面映射（返回 `E_EXHAUSTED`），而不是静默泄漏。
-/// 给 ktest 用的稳定入口（`t_surface_map` 直接调它）。
-///
-/// **为什么单独开一个**：`surface_map_blocks` 的签名里有 `mm::AspaceMapping` 与
-/// `alloc::vec::Vec`，把 `pub` 铺到它上面等于把这两个类型也变成 ABI 的一部分。
-/// 这里只加一层薄壳，语义一字不差。
+/// ADR-359 的分块测试入口。出错时已完成的块仍由调用方持有，丢弃即可回滚。
 #[cfg(all(feature = "framebuffer", feature = "handles"))]
 pub(crate) fn surface_map_blocks_pub(
     slot: u16,
@@ -2661,11 +2625,8 @@ fn surface_map_blocks(
                 None => mm::aspace_map_self(&frames[..take], block_va, flags, crate::vmo::MOD_VMO),
                 Some(s) => mm::aspace_map_slot(s, &frames[..take], block_va, flags, crate::vmo::MOD_VMO),
             };
-            match m {
-                // 已成功的块由 `out` 持有；本函数失败时调用方 drop `out` 即整批回滚。
-                Ok(v) => out.push(v),
-                Err(_) => return Err(crate::vmo::VmoError::Mm(mm::MmError::OutOfMemory)),
-            }
+            // 已完成的块仍归调用方。内部保留页表冲突等具体原因，14 号统一返回 -6。
+            out.push(m.map_err(crate::vmo::VmoError::Mm)?);
             done_in_seg += take;
             va_off += take as u64;
         }
@@ -2675,15 +2636,27 @@ fn surface_map_blocks(
     Ok(())
 }
 
+/// 14：把 VMO 或表面铺进某个 AS 的用户半区。**ADR-075 决策 6 的兼容扩展形**（`ABI_MINOR` 6 → 7）：
+///
+/// | 寄存器 | 扩展后语义 | 传旧值时 |
+/// | --- | --- | --- |
+/// | `rdi` | VMO 或表面句柄 | 不变 |
+/// | `rsi` | flags 位图：bit0 可写、bit1 可执行 | `0`⇒`USER_R`、`1`⇒`USER_RW`，与 P4b 逐字相同 |
+/// | `rdx` | AS 句柄（`ObjRef::ASpace`） | `0` = 调用者自己的 AS（今天 = 内核那份，即 `aspace_map_self`） |
+/// | `r10` | 请求的用户 VA | `0` = 内核从动态区发（P4b 的行为） |
+///
+/// 三条不许打折：①W+X 在**构造期**失败（`PageFlags::new` ⇒ `WxViolation` ⇒ `-1`），
+/// 所以这一刀虽然开始给 X，仍然给不出 RWX；②请求的 VA **要么原样拿到、要么明确拒绝**，
+/// 绝不静默改地址——这是"ELF 的 `p_vaddr` 搬不动"与"两个主人不能同信一段 VA"的交点；
+/// ③失败路径必须把刚登记的 VA 保留还回去，否则动态区被失败调用吃光。
+/// 映射挂进当前任务的资源袋 ⇒ 任务退出时由 `release_owned` 在锁外 drop（清叶子 + 还参考 + 放手 VA）。
 #[cfg(feature = "handles")]
+/// 同上：分派器不该替每个号背自己的缓冲（`sys_file_read` 的落盘块、`sys_process_start` 的
+/// StartupInfo 页、`sys_object_wait` 的等待格……）。整批内联时它的序言峰值实测 10,584 字节，
+/// 逐号拆开后降到只剩分派本身。
+#[inline(never)]
 fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
     let Some(owner) = crate::sched::current_identity() else { return E_BAD_HANDLE };
-    // 句柄可以是 **VMO** 或 **表面**（ADR-352 §2.6：不新增映射号，给 14 号加一条臂）。
-    //
-    // 表面按段映射：一段最多 `SEG_PAGES=64` 页，而 `aspace_map_slot` 收的是任意长度切片，
-    // 所以整段一次铺完，不需要像 VMO 那样受 `MAX_VMO_PAGES=16` 限制。
-    // 代价仍在：**一块 1000 页的表面要按段调用 16 次**（16 段），而不是一次。
-    // 这条写进 ADR-352 §4 负面，不藏。
     let (id, surf): (Option<crate::vmo::VmoId>, Option<(u16, u32)>) = {
         let h = crate::capability::handle::Handle(frame.rdi);
         match crate::capability::handle::resolve(h, owner, crate::capability::handle::RIGHT_MAP) {
@@ -2783,97 +2756,57 @@ fn sys_aspace_map(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
             }
         }
     };
-    // **表面按段铺**：每段最多 `SEG_PAGES=64` 页，而 `AspaceMapping` 只装得下 16 页，
-    // 所以一条表面会拆成**多个块**（每块 ≤16 页）。VMO 仍走原来那一条，行为一字不变。
-    //
-    // `blocks` 持有全部块：成功时逐块进资源袋，失败时整批 Drop 自动回滚。
-    let mut blocks: alloc::vec::Vec<mm::AspaceMapping> = alloc::vec::Vec::new();
+    // ADR-359：除尾段外每段都是整数个映射块。1000 页需要 63 项，超过
+    // MAX_OWNED 的请求在铺第一页之前拒绝。实际剩余槽位仍在 RUNQ 内统一检查。
     #[cfg(feature = "framebuffer")]
-    let is_surface = surf.is_some();
-    #[cfg(not(feature = "framebuffer"))]
-    let is_surface = false;
-    if is_surface {
-        #[cfg(feature = "framebuffer")]
-        if let Some((slot, gen)) = surf {
-            if let Err(_) = surface_map_blocks(slot, gen, as_slot, va, flags, &mut blocks) {
-                // 已铺的块随 `blocks` 一起 drop（自动解映射），VA 也要还。
-                if va_reserved {
-                    mm::release_va(va.0);
-                }
-                return E_EXHAUSTED;
-            }
+    const _: () = assert!(crate::display::surface::SEG_PAGES % mm::MAX_AS_MAP_PAGES == 0);
+    let needed = pages.div_ceil(mm::MAX_AS_MAP_PAGES);
+    let mut blocks = alloc::vec::Vec::new();
+    if needed == 0 || needed > crate::sched::MAX_OWNED || blocks.try_reserve_exact(needed).is_err() {
+        if va_reserved {
+            mm::release_va(va.0);
         }
-    } else {
-        let m = match id {
-            Some(v) => match as_slot {
+        return E_EXHAUSTED;
+    }
+    let mapped = match (id, surf) {
+        (Some(v), _) => {
+            let m = match as_slot {
                 None => crate::vmo::vmo_map_self(v, va, flags),
                 Some(s) => crate::vmo::vmo_map_slot(v, s, va, flags),
-            },
-            None => return E_BAD_HANDLE,
-        };
-        match m {
-            Ok(v) => blocks.push(v),
-            Err(_) => {
-                if va_reserved {
-                    mm::release_va(va.0);
-                }
-                return E_EXHAUSTED;
-            }
+            };
+            m.map(|b| blocks.push(b))
         }
+        #[cfg(feature = "framebuffer")]
+        (None, Some((slot, gen))) => surface_map_blocks(slot, gen, as_slot, va, flags, &mut blocks),
+        _ => Err(crate::vmo::VmoError::NoSuch),
+    };
+    // 有块时 AspaceMapping::drop 负责撤页和归还保留，不能再按地址重复释放。
+    if mapped.is_err() || blocks.len() != needed {
+        if blocks.is_empty() && va_reserved {
+            mm::release_va(va.0);
+        }
+        return E_EXHAUSTED;
     }
-    // 页额度与资源袋按**块**走：先算总页数（额度记账用），再逐块登记。
-    let total_pages: usize = blocks.iter().map(|b| b.pages()).sum();
-    let m = match blocks.pop() {
-        Some(m) => m,
-        None => {
-            if va_reserved {
-                mm::release_va(va.0);
-            }
+
+    // P6b：仅进程 AS 记页额度。提交失败时退回同一个 Job 的同一笔账，
+    // 避免按块重新查找归属。局部 Vec 在 RUNQ 放锁后才会析构。
+    let job = map_job.or_else(|| as_slot.and_then(crate::proc::job_of_aspace));
+    if let Some(j) = job {
+        if crate::proc::job_charge_pages(j, pages as u64).is_err() {
             return E_EXHAUSTED;
         }
-    };
-    // **页额度记账（P6b 余下，Q7 的第二项）**：只有铺进"某个进程名下的 AS"才记，
-    // 内核自己的 AS 与用例自建的 AS 不属于任何 Job ⇒ 不记。记账在映射成功之后：
-    // 额度不够就把这份映射当场丢掉（还没进资源袋，所以直接 drop 是安全的，不持锁），
-    // 并把刚登记的 VA 还回去 ⇒ 失败不留半截。
-    // ADR-098：这个 VA 是从**全局**表里占的（动态区/固定地址都算），会话装载作用域里要记账。
-    // **记在这里而不是 `own_current` 之后**：那一步把映射塞进调用者的袋子，而调用者
-    // （park 主任务）永不退出 ⇒ 袋不落地 ⇒ 这条 VA 的 `release_va` 等于永远不执行。
+    }
+    if crate::sched::own_current_asmaps(&mut blocks).is_err() {
+        if let Some(j) = job {
+            crate::proc::job_refund_pages(j, pages as u64);
+        }
+        return E_EXHAUSTED;
+    }
+    // ADR-098：只把已经提交的全局保留交给会话，失败请求不能占用会话名额。
     if va_reserved {
         let _ = note_va_current(va.0);
     }
-    if let Some(s) = as_slot {
-        let job = map_job.or_else(|| crate::proc::job_of_aspace(s));
-        if let Some(job) = job {
-            if crate::proc::job_charge_pages(job, total_pages as u64).is_err() {
-                drop(m);
-                drop(blocks);
-                if va_reserved {
-                    mm::release_va(va.0);
-                }
-                return E_EXHAUSTED;
-            }
-        }
-    }
-    // **逐块进袋**：一块表面可能拆成多个 `AspaceMapping`，每块各自 Drop 解映射。
-    // 袋子满了（`MAX_OWNED=24`）就整体失败——**不静默漏掉后面的块**。
-    // 一块 1000 页的表面要 63 块，今天**必然装不下**，这是 ADR-352 未决 6 的硬限制。
-    for b in blocks.drain(..) {
-        if crate::sched::own_current(crate::sched::OwnedItem::AsMap(b)).is_err() {
-            drop(m);
-            if va_reserved {
-                mm::release_va(va.0);
-            }
-            return E_EXHAUSTED;
-        }
-    }
-    match crate::sched::own_current(crate::sched::OwnedItem::AsMap(m)) {
-        Ok(()) => va.0,
-        // 袋子满了：own_current 会**先放 RUNQ 再 drop**，映射与 VA 都由那个 Drop 还掉
-        Err(_) => {
-            E_EXHAUSTED
-        }
-    }
+    va.0
 }
 
 /// 给一个**刚绑定的**进程预置 0/1/2 三个标准流（ADR-187）。
@@ -4969,7 +4902,7 @@ fn sys_reboot(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 
 /// 44（ADR-153，D3）：用户态文本上屏。
 ///
-/// **每帧重新 `Frame::init()`**：帧缓冲的映射在 `frame.rs` 里是幂等的（同一块物理
+/// **每帧重新 `Frame::output()`**：帧缓冲的映射在 `frame.rs` 里是幂等的（同一块物理
 /// 内存再映射一次拿到同样的 VA），所以这里不需要一个全局 `Frame` 单例——那会让
 /// "帧缓冲只在测试图案阶段存在"这个既有事实变成一个新约束。
 #[cfg(all(feature = "handles", feature = "framebuffer"))]
@@ -4996,9 +4929,10 @@ fn sys_fb_text(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
         k += 1;
     }
     let Ok(text) = core::str::from_utf8(&s[..len]) else { return E_INVALID };
-    let Ok(f) = crate::frame::Frame::init() else { return E_IO };
+    let Ok(f) = crate::frame::Frame::output() else { return E_IO };
     let Some(term) = crate::fbcon::Term::new(&f) else { return E_IO };
     let (n, _r) = term.puts(&f, col, row, text);
+    if f.present_checked().is_err() { return E_IO; }
     n
 }
 
@@ -5006,9 +4940,11 @@ fn sys_fb_text(frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
 #[cfg(all(feature = "handles", feature = "framebuffer"))]
 #[inline(never)]
 fn sys_fb_clear(_frame: &crate::arch::x86_64::trap::TrapFrame) -> u64 {
-    let Ok(f) = crate::frame::Frame::init() else { return E_IO };
+    let Ok(f) = crate::frame::Frame::output() else { return E_IO };
     let Some(term) = crate::fbcon::Term::new(&f) else { return E_IO };
-    u64::from(term.clear_viewport(&f))
+    let cleared = term.clear_viewport(&f);
+    if f.present_checked().is_err() { return E_IO; }
+    u64::from(cleared)
 }
 
 /// 46（ADR-157）：内核身份与内存读数。

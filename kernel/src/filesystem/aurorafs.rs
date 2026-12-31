@@ -700,7 +700,8 @@ impl AuroraDirState {
             self.disk_done = true;
             self.pending_cursor = 0;
         }
-        // ADR-902：脏写缓存尚未落盘的文件也要出现在目录枚举里；与盘上条目重名时以盘上为准。
+        // ADR-902：只有读写档有待落盘文件。只读档枚举完盘上条目后直接结束。
+        #[cfg(feature = "aurorafs-rw")]
         while (self.pending_cursor as usize) < super::aurorafs_writebuf::MAX_WRITEBUF {
             let idx = self.pending_cursor as usize;
             self.pending_cursor = self.pending_cursor.saturating_add(1);

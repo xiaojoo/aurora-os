@@ -23,6 +23,16 @@ impl Clip {
         core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
     }
 
+    /// 完整写入才返回 true。编辑器复制、剪切失败时必须保留旧剪贴板。
+    pub fn try_set(&mut self, s: &str) -> bool {
+        if s.len() > CLIP_CAP {
+            return false;
+        }
+        self.buf[..s.len()].copy_from_slice(s.as_bytes());
+        self.len = s.len() as u16;
+        true
+    }
+
     /// 写入文本（按 UTF-8 字符边界截断到容量）；返回是否截断。
     pub fn set(&mut self, s: &str) -> bool {
         let mut n = s.len().min(CLIP_CAP);

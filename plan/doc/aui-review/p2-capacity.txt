@@ -1,0 +1,31 @@
+Static estimates only. Two clients, two slots each, one same-size output.
+Each process includes 3 startup pages. The service total includes output.
+Each task has 48 owned slots including existing resources.
+Check spare slots on both parent and child. Job counts shared mappings twice.
+Current chunked mapping uses a fixed 240x320 program and address layout.
+Proposed aggregate mapping needs one owner per full view.
+Proposed windowed mapping unmaps before remapping at most 16 pages per view.
+
+240x320  pages/surface=75  blocks/surface=5  physical surface pages=375
+Optional kernel snapshot and staging pages outside Job=512
+scheme      each client      service        output      Job   owned limit
+            pages/items   pages/items   pages/items   pages
+chunked       153/13        378/28         75/5         684   check existing usage
+aggregate     153/5         378/8          75/1         684   check existing usage
+windowed       35/5          83/8          16/1         153   check existing usage
+
+640x480  pages/surface=300  blocks/surface=19  physical surface pages=1500
+Optional kernel snapshot and staging pages outside Job=2048
+scheme      each client      service        output      Job   owned limit
+            pages/items   pages/items   pages/items   pages
+chunked       603/41       1503/98        300/19       2709   service exceeds limit
+aggregate     603/5        1503/8         300/1        2709   check existing usage
+windowed       35/5          83/8          16/1         153   check existing usage
+
+1280x800  pages/surface=1000  blocks/surface=63  physical surface pages=5000
+Optional kernel snapshot and staging pages outside Job=4096
+scheme      each client      service        output      Job   owned limit
+            pages/items   pages/items   pages/items   pages
+chunked      2003/129      5003/318      1000/63       9009   one surface exceeds limit
+aggregate    2003/5        5003/8        1000/1        9009   check existing usage
+windowed       35/5          83/8          16/1         153   check existing usage

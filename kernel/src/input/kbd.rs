@@ -42,6 +42,10 @@ const ACK: u8 = 0xFA;
 const RING_CAP: usize = 64;
 /// 键入**字符**环（不是扫描码环）：解码在 ISR 里做完，因为它是纯算术、不分支到内存。
 static RING: [AtomicU8; RING_CAP] = [const { AtomicU8::new(0) }; RING_CAP];
+// 实体 Tab 的修饰位与字符同槽、同一次 HEAD 发布。松键后再查 SHIFT 会丢失方向，
+// 改走 UI_KEY 又可能与字符环里的 Esc 颠倒顺序。
+#[cfg(feature = "desktop-ui")]
+static TAB_MODS: [AtomicU8; RING_CAP] = [const { AtomicU8::new(0) }; RING_CAP];
 static HEAD: AtomicUsize = AtomicUsize::new(0);
 static TAIL: AtomicUsize = AtomicUsize::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
@@ -126,6 +130,12 @@ const CHAR_MAP: [u8; 128] = [
 /// 修饰位：`0x10` Shift、`0x20` Ctrl（与 `aui_editor::{UI_UP..,UI_SHIFT,UI_CTRL}` 一致）。
 /// 单独按方向键时就是旧的 `0x80`（上）/`0x81`（下），终端 `inject_arrow` 口径不变。
 static UI_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn ui_modifiers() -> u8 {
+    let shift = if SHIFT.load(Ordering::Relaxed) { 0x10 } else { 0 };
+    let ctrl = if CTRL.load(Ordering::Relaxed) { 0x20 } else { 0 };
+    shift | ctrl
+}
 
 /// 面板开着（模态）：Esc / Enter 在这时**归 UI**，不进控制台环。
 /// 由 UI 每拍同步一次（原子写，便宜），所以面板关着时 shell 拿到 Enter 的语义一字不变。
@@ -400,14 +410,15 @@ match code {
     Code::Ui(k) => {
         // 单一槽：UI 每拍取一次；没取走就被下一次覆盖（丢一次方向键无害）。
         // ADR-814：带上 Shift / Ctrl 修饰位（0x10 / 0x20）。
-        let shift = if SHIFT.load(Ordering::Relaxed) { 0x10 } else { 0 };
-        let ctrl = if CTRL.load(Ordering::Relaxed) { 0x20 } else { 0 };
-        UI_KEY.store(k | shift | ctrl, Ordering::Release);
+        UI_KEY.store(k | ui_modifiers(), Ordering::Release);
         // 账目：这一字节**没变成字符**，仍记在"吞掉"格 —— 与它从前当 ExtTail 时同格，
         // 于是分账等式（见 `kbd_isr` 的分账注释）不用改口径。
         SWALLOWED.fetch_add(1, Ordering::Relaxed);
     }
     Code::Char(c) => {
+        // 在 apply_ctrl 前识别实体 Tab，Ctrl+I 转换后也是 0x09。
+        #[cfg(feature = "desktop-ui")]
+        let tab_mods = if c == b'\t' { ui_modifiers() } else { 0 };
         // ADR-814：Ctrl 优先（Ctrl+C 等仍压成控制码，Shift 不改变控制码）；
         // 未按 Ctrl 时按 Shift 做上档转换（小写→大写、数字/符号→上档符号）。
         let c = if CTRL.load(Ordering::Relaxed) {
@@ -433,6 +444,8 @@ match code {
             DROPPED.fetch_add(1, Ordering::Relaxed);   // 环满：丢新键并计数，不覆盖、不等待
         } else {
             RING[h].store(c, Ordering::Relaxed);
+            #[cfg(feature = "desktop-ui")]
+            TAB_MODS[h].store(tab_mods, Ordering::Relaxed);
             HEAD.store((h + 1) % RING_CAP, Ordering::Release);
             PUSHED.fetch_add(1, Ordering::Relaxed);
         }
@@ -511,13 +524,22 @@ pub fn enabled() -> bool {
 /// 取一个键入字符。`user::sys_console_io` 的读路径先取串口环、再取这里（零新 syscall，
 /// 裁决见 ADR-083 决策 5）。
 pub fn read_char() -> Option<u8> {
+    read_char_with_tab_modifiers().map(|(c, _)| c)
+}
+
+/// 取一个字符及 Tab 按下时的修饰位。其余字符和注入字节的修饰位为 0。
+pub(crate) fn read_char_with_tab_modifiers() -> Option<(u8, u8)> {
     let t = TAIL.load(Ordering::Relaxed);
     if t == HEAD.load(Ordering::Acquire) {
         return None;
     }
     let b = RING[t].load(Ordering::Relaxed);
+    #[cfg(feature = "desktop-ui")]
+    let tab_mods = TAB_MODS[t].load(Ordering::Relaxed);
+    #[cfg(not(feature = "desktop-ui"))]
+    let tab_mods = 0;
     TAIL.store((t + 1) % RING_CAP, Ordering::Release);
-    Some(b)
+    Some((b, tab_mods))
 }
 
 /// **ADR-504**：往环里**直接放一个字符**。仅供内核用例做「预置按键」。
@@ -539,6 +561,8 @@ pub fn inject_char(ch: u8) -> bool {
         return false;
     }
     RING[h].store(ch, Ordering::Relaxed);
+    #[cfg(feature = "desktop-ui")]
+    TAB_MODS[h].store(0, Ordering::Relaxed);
     HEAD.store(next, Ordering::Release);
     true
 }

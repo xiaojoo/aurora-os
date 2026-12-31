@@ -1,0 +1,18 @@
+archived source flip.sha256 20/20 replay.sha256 2/2
+first/run-001 virtio-vga d194ed304fe6 DESKTOP-OK flips=32 rects=54 ppm=8
+first/run-002 virtio-gpu-pci d194ed304fe6 DESKTOP-OK flips=36 rects=70 ppm=8
+first/run-003 virtio-vga d194ed304fe6 DESKTOP-OK flips=0 rects=49 ppm=8 old check missed fallback
+final/run-001 virtio-vga d194ed304fe6 DESKTOP-OK flips=33 rects=55 ppm=8
+final/run-002 virtio-gpu-pci d194ed304fe6 DESKTOP-OK flips=34 rects=55 ppm=8
+final/run-003 virtio-vga d194ed304fe6 DESKTOP-OK flips=0 rects=46 ppm=8
+final/run-004 virtio-vga d194ed304fe6 CONTENT-MISMATCH flips=0 rects=50 ppm=8
+final/run-005 std-vga d194ed304fe6 DESKTOP-OK framebuffer ppm=10
+final/run-006 virtio-vga 938e27c73374 DESKTOP-OK sync motion=0/0 ppm=8
+tcg/run-001 virtio-vga d194ed304fe6 DESKTOP-OK flips=50 rects=143 ppm=8
+tcg/run-002 virtio-gpu-pci d194ed304fe6 DESKTOP-OK flips=51 rects=147 ppm=8
+negative/fenced/run-001 virtio-vga 8ce44e539144 CONTENT-MISMATCH fence 15/14 ppm=2
+negative/bypass/run-001 virtio-vga 445f878242c6 CONTENT-MISMATCH fence 15/14 ppm=2
+review-OBzZrKjt/desktop.8bWYjRC9/run-001 virtio-vga d7af92fe63db DESKTOP-OK flips=34 rects=62 ppm=8
+review-OBzZrKjt/desktop.8bWYjRC9/run-002 virtio-vga d7af92fe63db DESKTOP-OK flips=0 rects=55 ppm=8
+review-OBzZrKjt/desktop.8bWYjRC9/run-003 virtio-vga d7af92fe63db CONTENT-MISMATCH flips=0 rects=45 ppm=8
+review-OBzZrKjt/desktop.8bWYjRC9/run-004 virtio-vga d7af92fe63db DESKTOP-OK flips=36 rects=67 ppm=8

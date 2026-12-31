@@ -23,6 +23,9 @@ pub mod theme;
 
 /// 一个控件的布局结果与绘制命令。
 ///
+/// 固定容量的结果在追加失败时保留已有内容。执行前可用 [`Self::overflowed`]
+/// 区分恰好填满与不完整的结果，按需分批重建。
+///
 /// ## 为什么把两件事放在一起
 ///
 /// 布局产出的 `Rect` 就是绘制命令要填的目标 —— 拆成两次调用
@@ -33,6 +36,7 @@ pub struct Rendered {
     rect_len: usize,
     cmds: [DrawCmd; MAX_CMDS],
     cmd_len: usize,
+    overflowed: bool,
     /// **ADR-587：每个矩形对应哪条命令**（`usize::MAX` = 没有）。
     ///
     /// **为什么需要它**：实测（ADR-586）发现 `rects` 与 `cmds` 是**两个独立数组**，
@@ -55,8 +59,14 @@ impl Rendered {
             rect_len: 0,
             cmds: [DrawCmd::FillRect { rect: Rect { origin: aui_core::Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO }, rgba: 0 }; MAX_CMDS],
             cmd_len: 0,
+            overflowed: false,
             rect_cmd: [usize::MAX; MAX_CMDS],
         }
+    }
+
+    /// 是否有追加因容量不足而被拒绝。后续成功追加不会清除这个标记。
+    pub const fn overflowed(&self) -> bool {
+        self.overflowed
     }
 
     /// 记一个布局矩形。
@@ -64,6 +74,8 @@ impl Rendered {
         if self.rect_len < MAX_CMDS {
             self.rects[self.rect_len] = r;
             self.rect_len += 1;
+        } else {
+            self.overflowed = true;
         }
     }
 
@@ -72,6 +84,8 @@ impl Rendered {
         if self.cmd_len < MAX_CMDS {
             self.cmds[self.cmd_len] = c;
             self.cmd_len += 1;
+        } else {
+            self.overflowed = true;
         }
     }
 
@@ -86,30 +100,27 @@ impl Rendered {
     /// |---|---|
     /// | 矩形有填色 | `rect_cmd[i] = 命令下标` |
     /// | 矩形没有命令 | `rect_cmd[i] = usize::MAX` |
-    /// | 已满 | 不记 |
+    /// | 任一数组已满 | 设置溢出标记，矩形和命令都不追加 |
     pub fn push_rect_with_fill(&mut self, r: Rect, rgba: u32) {
-        if self.rect_len >= MAX_CMDS || self.cmd_len >= MAX_CMDS {
-            return;
-        }
-        let ci = self.cmd_len;
-        self.rects[self.rect_len] = r;
-        self.rect_cmd[self.rect_len] = ci;
-        self.rect_len += 1;
-        self.cmds[ci] = DrawCmd::FillRect { rect: r, rgba };
-        self.cmd_len += 1;
+        self.push_pair(r, DrawCmd::FillRect { rect: r, rgba });
     }
 
     /// 和 `push_rect_with_fill` 同一个记账纪律，只是命令换成 `DrawCmd::RoundRect`
     /// （圆角矩形——借鉴 GPUI 的 Quad 设计，纯 CPU 整数扫描线实现）。
     pub fn push_rect_with_round_fill(&mut self, r: Rect, radius: Px, rgba: u32) {
+        self.push_pair(r, DrawCmd::RoundRect { rect: r, radius, rgba });
+    }
+
+    fn push_pair(&mut self, r: Rect, cmd: DrawCmd) {
         if self.rect_len >= MAX_CMDS || self.cmd_len >= MAX_CMDS {
+            self.overflowed = true;
             return;
         }
         let ci = self.cmd_len;
         self.rects[self.rect_len] = r;
         self.rect_cmd[self.rect_len] = ci;
         self.rect_len += 1;
-        self.cmds[ci] = DrawCmd::RoundRect { rect: r, radius, rgba };
+        self.cmds[ci] = cmd;
         self.cmd_len += 1;
     }
 
@@ -1050,6 +1061,69 @@ mod tests {
 
     fn rect(w: u16, h: u16) -> Rect {
         Rect { origin: aui_core::Point { x: Px::ZERO, y: Px::ZERO }, w: Px(w), h: Px(h) }
+    }
+
+    #[test]
+    fn seventeenth_fill_is_observable_without_corrupting_the_first_sixteen() {
+        let mut r = Rendered::empty();
+        for i in 0..16 {
+            r.push_rect_with_fill(rect(i + 1, 1), u32::from(i));
+        }
+        assert!(!r.overflowed());
+        let full = r.clone();
+        r.push_rect_with_fill(rect(17, 1), 16);
+        assert!(r.overflowed(), "第 17 条命令被悄悄丢弃，调用方无法识别不完整的结果");
+        assert_eq!(r.rects(), full.rects());
+        assert_eq!(r.cmds(), full.cmds());
+        for i in 0..16 {
+            assert_eq!(r.fill_rgba_of(i), Some(i as u32));
+        }
+    }
+
+    #[test]
+    fn paired_appends_are_atomic_when_only_one_array_is_full() {
+        let at = rect(10, 8);
+        for full_rects in [true, false] {
+            let mut r = Rendered::empty();
+            for _ in 0..MAX_CMDS {
+                if full_rects {
+                    r.push_rect(at);
+                } else {
+                    r.push_cmd(DrawCmd::FillRect { rect: at, rgba: 1 });
+                }
+            }
+            assert!(!r.overflowed());
+            for rounded in [true, false] {
+                let mut attempt = r.clone();
+                if rounded {
+                    attempt.push_rect_with_round_fill(at, Px(1), 2);
+                } else {
+                    attempt.push_rect_with_fill(at, 2);
+                }
+                assert!(attempt.overflowed());
+                assert_eq!(attempt.rects(), r.rects());
+                assert_eq!(attempt.cmds(), r.cmds());
+                assert_eq!(attempt.fill_rgba_of(0), None);
+            }
+        }
+    }
+
+    #[test]
+    fn separate_appends_report_overflow_even_after_a_later_success() {
+        let mut rects = Rendered::empty();
+        let mut cmds = Rendered::empty();
+        let at = rect(2, 3);
+        let cmd = DrawCmd::FillRect { rect: at, rgba: 1 };
+        for _ in 0..=MAX_CMDS {
+            cmds.push_cmd(cmd);
+            rects.push_rect(at);
+        }
+        assert!(rects.overflowed() && cmds.overflowed());
+        rects.push_cmd(cmd);
+        cmds.push_rect(at);
+        assert!(rects.overflowed() && cmds.overflowed());
+        assert_eq!((rects.rects().len(), rects.cmds().len()), (MAX_CMDS, 1));
+        assert_eq!((cmds.rects().len(), cmds.cmds().len()), (1, MAX_CMDS));
     }
 
     // ---- rounded_panel / push_rect_with_round_fill ----

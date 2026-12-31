@@ -1,0 +1,57 @@
+静态文案覆盖 1030 个可见码点 × 2 字重
+scratch save handled=true dirty=true->true notice=Some("草稿暂不能保存")
+cut bytes=512 ok=true left=0 clip=512 notice=false undo_exact=true paste_exact=true
+cut bytes=513 ok=true left=513 clip=0 notice=true undo_exact=false paste_exact=false
+cut bytes=514 ok=true left=514 clip=0 notice=true undo_exact=false paste_exact=false
+cut bytes=2048 ok=true left=2048 clip=0 notice=true undo_exact=false paste_exact=false
+cut bytes=2049 ok=true left=2049 clip=0 notice=true undo_exact=false paste_exact=false
+backspace 中 remaining_scalars=0
+backspace é remaining_scalars=0
+backspace 🇨🇳 remaining_scalars=0
+backspace 👩‍💻 remaining_scalars=0
+history saved=A undo_then_insert=B dirty=true
+history selected=2048 cut=false left=2049 undo=true restored=false final_bytes=2048 ends_Z=true dirty=false
+history selected=2049 cut=false left=2050 undo=true restored=false final_bytes=2049 ends_Z=true dirty=false
+history selected=2048 delete=true left=1 undo=true restored=true final_bytes=2049 ends_Z=true dirty=true
+history selected=2049 delete=false left=2050 undo=true restored=false final_bytes=2049 ends_Z=true dirty=false
+app titles=13 weight=Regular missing=""
+app titles=13 weight=SemiBold missing=""
+IME keys=10 roles=47/47
+glyph 浏 U+6D4F regular=Some(14) semibold=Some(14)
+glyph 览 U+89C8 regular=Some(14) semibold=Some(14)
+glyph 器 U+5668 regular=Some(14) semibold=Some(14)
+glyph 渲 U+6E32 regular=Some(14) semibold=Some(14)
+glyph 染 U+67D3 regular=Some(14) semibold=Some(14)
+IME shi commits=21/22 bytes=63 pending=shi
+IME confirmed=100 undo_remaining=99 cancelled_unchanged=true
+blend direct=ff80007f counted=ff80007f blit direct=00ff00ff counted=00ff00ff counted_pixels=2 extra_oob_count=0
+clip covering both pixels blend=ff80007f blit=00ff00ff
+nested clip/count orders=2 requested=7 writable=3
+widget overflowed=true
+widget pushes=17 cmds=16 rects=16
+RGBA src=80000080 dst=0000ffff blend_over=80007fff composite=80007fff
+consumed=1 present_after_composite=true present_after_redamage=true calls=2
+present Err ok=false pending=1; Ok(0) ok=false pending=1
+alpha=0,1,127,128,254,255 batch=2 retry=Io,0,1,3,23B ack=24B next=1
+busy ticks=1000 presents=0 dirty=true
+after one idle tick presents=1
+timed ticks=1000 step_ms=1 presents=58 rejected_frame_retried=true
+desktop editor diff 512_vs_513=67 512_round_trip=0 513_round_trip=16297 pasted513_vs_512=16364
+drag start rects=2 sum_area=194556 changed=36721 different_from_full=0
+drag hold rects=1 sum_area=1036 changed=0 different_from_full=0
+drag move rects=1 sum_area=453696 changed=326490 different_from_full=0
+drag edge rects=1 sum_area=324688 changed=226532 different_from_full=0
+drag release rects=1 sum_area=169 changed=0 different_from_full=0
+clip 1x1 at (0,0) nonzero=1 different_from_full=0
+clip 1x1 at (512,320) nonzero=1 different_from_full=0
+clip 1x1 at (1050,42) nonzero=33536 different_from_full=0
+clip 1x1 at (640,720) nonzero=40460 different_from_full=0
+clip 1x1 at (640,785) nonzero=46080 different_from_full=0
+move (645,400) rects=1 sum_area=1221 different_from_full=0
+move (1050,42) rects=2 sum_area=209099 different_from_full=0
+move (640,720) rects=2 sum_area=400218 different_from_full=0
+move (640,785) rects=2 sum_area=89624 different_from_full=0
+move (512,320) rects=2 sum_area=114816 different_from_full=0
+open browser rects=2 different_from_full=0
+browser label x=479 y=210 colors per cell 研/浏/览=16/16/15
+AUI verification passed

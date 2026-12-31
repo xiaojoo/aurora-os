@@ -567,6 +567,7 @@ public_api = [
   "user::debug_load",
   "user::ABI_MAJOR",
   "user::ABI_MINOR",
+  "user::TRAMPOLINE_VA",
   "user::load",
   "user::load_into",
   "user::SESSION_VA_CAP",
@@ -956,17 +957,11 @@ status = "已落地"
 module_id = "display"
 owner = "display"
 layer = "hal"
-source_modules = ["display/frame", "display/fbcon", "display/surface", "display/submit", "display/ramfb", "display/output"]
+source_modules = [
+  "display/frame", "display/fbcon", "display/surface", "display/submit", "display/ramfb",
+  "display/gpu", "display/buffer", "display/damage", "display/output", "display/flip_history",
+]
 public_api = [
-  "output::active_kind",
-  "output::use_gpu",
-  "output::geometry",
-  "output::gpu_present_rect",
-  "output::hardware_cursor_active",
-  "output::cursor_update",
-  "output::cursor_hide",
-  "output::sync_mouse_bounds",
-  "output::OutputKind",
   "fbcon::BAND_ROWS",
   "fbcon::drain_and_draw",
   "fbcon::hit_test",
@@ -975,7 +970,9 @@ public_api = [
   "fbcon::CELL_W",
   "fbcon::Term",
   "frame::Frame",
-  "frame::FrameError",
+  "frame::FrameError", "frame::DesktopPresenter", "flip_history::FlipHistory",
+  "damage::Damage",
+  "output::start", "output::is_gpu", "output::cursor",
   "surface::SurfError",
   "surface::SurfaceInfo",
   "surface::create",
@@ -989,6 +986,7 @@ public_api = [
 "submit::PresentError",
 "submit::acquire",
 "submit::gfx_owns_display",
+"submit::owns_display",
 "submit::release",
 "submit::force_release_for",
 "submit::info_bytes",
@@ -1077,16 +1075,15 @@ public_api = [
   "fbcon::Chrome",
 ]
 allowed_callers = ["integration", "sched", "capability"]
-dependencies = ["boot", "diagnostics", "memory", "pci", "sync", "driver", "input"]
+dependencies = ["boot", "diagnostics", "memory", "pci", "sync", "driver"]
 forbidden_dependencies = ["storage", "capability"]
 known_violations = []
 context = ["BOOT", "KERNEL"]
 error_classes = ["A", "B"]
-resource_ownership = "帧缓冲的 UC 映射窗口与终端文本栅格（含一次性冻结闸门）（随 Frame drop 解映射并放手 VA 保留）；不拥有物理帧，也不拥有显示设备配置。"
-error_policy = "没有 framebuffer / 模式不支持 / 几何自相矛盾 / 坐标越界 → 一律返回具体错误，不降级、不夹到边界。"
-# ADR-760 十二：原来这里是 `[]`，而 ramfb 与 submit 各有 U2 —— 这张表被当成
-# "本模块还剩几处"来读时会读错。frame 已在第十一片清零（进 `[forbid]`）。
-unsafe_scope = ["display/ramfb:U2", "display/submit:U2"]
+resource_ownership = "输出槽 SCAN 持有 VirtIO 扫描输出与资源键，或已注册的 ramfb 缓冲信息。设备命令在槽锁外执行。Frame 借用缓存的帧缓冲窗口或使用共用后缓冲，按帧记录脏矩形。gpu-async 桌面保留一份在途损伤和一份 CPU 累积损伤，末次刷新确认后交换资源键。"
+error_policy = "启动时 VirtIO 初始化失败则尝试帧缓冲，两者均不可用时记录串口回退。异步帧在途时合并下一帧损伤。输出槽冲突或命令失败返回 FrameError::Unavailable，桌面在硬件光标失败时恢复软件绘制。"
+# 显示提交和表面跨段访问复用 MmioWindow，显示域仅 ramfb 涉及 U2。
+unsafe_scope = ["display/ramfb:U2"]
 test_targets = []
 # S6b：正文区一次性写完就落冻结闸门，**滚动与真日志镜像还没做**
 status = "部分落地"
@@ -1213,7 +1210,13 @@ unsafe_scope = ["network/arp_table:U4"]  # 2026-12-14（ADR-760 第九片）：s
 module_id = "driver"
 owner = "driver"
 layer = "hal"
-source_modules = ["driver", "driver/ahci", "driver/ahci_geom", "driver/virtio", "driver/virtio_gpu", "driver/virtio_gpu/cursor", "driver/virtio_gpu/gpu_proto", "driver/virtio_gpu/gpu_res", "driver/virtio_gpu/transport", "driver/nvme", "driver/xhci", "driver/fw_cfg"]
+source_modules = [
+  "driver", "driver/ahci", "driver/ahci_geom", "driver/virtio", "driver/nvme", "driver/xhci", "driver/fw_cfg",
+  "driver/virtio/queue", "driver/virtio/transport", "driver/virtio/gpu/mod", "driver/virtio/gpu/backing",
+  "driver/virtio/gpu/control", "driver/virtio/gpu/device", "driver/virtio/gpu/layout",
+  "driver/virtio/gpu/protocol", "driver/virtio/gpu/cursor",
+  "driver/virtio/gpu/flip", "driver/virtio/gpu/swap",
+]
 public_api = [
   "driver::DriverCtx", "driver::DmaHandle", "driver::DriverError", "driver::IrqHandle",
   "driver::MmioHandle", 
@@ -1229,6 +1232,16 @@ public_api = [
   "ahci::async_alloc_lease", "ahci::async_copy_in", "ahci::async_copy_out", "ahci::async_submit",
   "ahci::async_reap", "ahci::async_cancel", "ahci::async_release", "ahci::async_stats",
   "ahci::async_quarantine_for_test", "ahci::async_recover_for_test",
+  "virtio::MOD_VIRTIO", "virtio::common_bar", "transport::Transport",
+  "queue::MAX_QUEUE_SIZE", "queue::descriptor_offset", "queue::Ring", "queue::SplitQueue",
+  "driver/virtio/gpu/mod::Scanout", "driver/virtio/gpu/mod::Error", "backing::Key",
+  "control::ControlQueue", "control::CursorQueue", "control::QueueError", "control::QueueTransport",
+  "control::AsyncTransport", "flip::BATCH_RECTS", "transport::poll_budget",
+  "device::GpuDevice", "device::GpuDeviceError", "layout::BufferLayout", "layout::PixelFormat",
+  "protocol::Backing", "protocol::CapsetInfo", "protocol::CursorImage", "protocol::CursorPosition",
+  "protocol::DisplayInfoSet", "protocol::ProtocolError", "protocol::GpuError", "protocol::Rect", "protocol::HEADER_BYTES",
+  "protocol::CURSOR_SIDE", "protocol::FORMAT_B8G8R8A8_UNORM", "protocol::FORMAT_B8G8R8X8_UNORM",
+  "protocol::DISPLAY_RESPONSE_BYTES", "protocol::MAX_SCANOUTS",
   "virtio::VirtioError", "virtio::read_block", "virtio::write_block", "virtio::read_block_at",
   "virtio::write_block_at", "virtio::read_modify_write", "virtio::bind_net", "virtio::send_raw", "virtio::receive",
   "virtio::ASYNC_SLOTS", "virtio::ASYNC_MAX_SECTORS", "virtio::VirtioCancel", "virtio::VirtioIoCompletion",
@@ -1253,24 +1266,7 @@ public_api = [
   "xhci::TRB_RING_SIZE",
   "xhci::setup_event_ring", "xhci::EventRingReading", "xhci::EventRingError",
   "xhci::build_erst_entry", "xhci::parse_erst_entry", "xhci::ERST_ENTRY_BYTES",
-  "xhci::run_device", "xhci::RunReading", "xhci::RunError", "ahci::online_running_ports",
-  # ADR-905～908：virtio-gpu 2D 驱动（复用 virtio capability 只读解析）
-  "virtio::find_cap", "virtio::read_caps", "virtio::wait_u16", "virtio::MOD_VIRTIO",
-  "virtio_gpu::init", "gpu_res::ensure_primary", "gpu_res::present_rect_with", "gpu_res::PrimaryInfo",
-  "gpu_res::ResourceTable", "transport::events_clear", "transport::events_read",
-  "transport::Link", "transport::Queue", "transport::control_cmd", "transport::find_gpu", "transport::start",
-  "cursor::CursorStats", "cursor::ensure_cursor", "cursor::move_cursor", "cursor::hide_cursor", "cursor::stats",
-  "gpu_proto::DISPLAY_INFO_BYTES", "gpu_proto::FORMAT_B8G8R8A8_UNORM", "gpu_proto::HDR_BYTES",
-  "gpu_proto::MAX_PMODES", "gpu_proto::REQ_LIMIT", "gpu_proto::RESP_LIMIT", "gpu_proto::RESP_OFF",
-  "gpu_proto::resource_unref",
-  "gpu_proto::RESP_OK_DISPLAY_INFO", "gpu_proto::RESP_OK_NODATA", "gpu_proto::SMALL_REQ",
-  "gpu_proto::PMode", "gpu_proto::Rect", "gpu_proto::clip_rect", "gpu_proto::get_display_info",
-  "gpu_proto::parse_display_info", "gpu_proto::resource_attach_backing", "gpu_proto::resource_create_2d",
-  "gpu_proto::resource_detach_backing", "gpu_proto::resource_flush", "gpu_proto::resp_type",
-  "gpu_proto::selftest", "gpu_proto::set_scanout", "gpu_proto::transfer_to_host_2d",
-  "gpu_proto::move_cursor", "gpu_proto::update_cursor",
-  "gpu_proto::get_capset_info", "gpu_proto::get_capset", "gpu_proto::get_edid",
-  "gpu_proto::get_u32", "gpu_proto::resp_name", "gpu_proto::RESP_OK_CAPSET_INFO", "gpu_proto::RESP_OK_EDID",]
+  "xhci::run_device", "xhci::RunReading", "xhci::RunError", "ahci::online_running_ports",]
 allowed_callers = ["diagnostics", "integration", "sched", "storage", "network", "display"]
 dependencies = [
   "sync","arch", "boot", "instructions", "irq", "memory", "network", "pci", "time", "once"]  # 2026-12-18 修复㉕：msix 旗子等待的周期读数走环外叶模块（ADR-079 补记六）
@@ -1278,7 +1274,7 @@ forbidden_dependencies = ["storage"]
 known_violations = []
 context = ["KERNEL"]
 error_classes = ["A", "B", "C"]
-resource_ownership = "驱动模块身份、MMIO/DMA 能力句柄表、槽位与 generation、授权与撤销状态、驱动资源统计；kdump 专用 AHCI 口与常驻 DMA 环由 capture 编排独占。"
+resource_ownership = "驱动模块身份、MMIO/DMA 能力句柄表、槽位与 generation、授权与撤销状态、驱动资源统计。gpu-async 独占两份扫描 DMA，控制队列单条在途，失败隔离至确认复位。kdump 专用 AHCI 口与常驻 DMA 环由 capture 编排独占。"
 error_policy = "Denied/WrongContext/ResourceExhausted/MappingError；越权/世代不匹配 → 拒绝并记事件。"
 # ADR-760 十九：driver 整棵树清零（十八：TABLE/REGISTRY 进 IrqSpinLock；十九：ahci 的 ARM 进 AtomicU64）。
 # `driver/mod.rs` 顶部 `#![forbid(unsafe_code)]` 覆盖 mod/ahci/virtio/nvme/xhci。
@@ -1386,7 +1382,7 @@ source_modules = [
   "filesystem/fs_rw", "filesystem/fsw_lock", "filesystem/gpt", "filesystem/initramfs", "filesystem/vfs", "filesystem/vfs_ro",
   "filesystem/aurorafs_writebuf",
   "filesystem/part", "filesystem/root_arg",]
-public_api = ["filesystem::block_io", "filesystem::block_notify", "filesystem::fat32", "filesystem::fs_open", "filesystem::gpt", "filesystem::initramfs", "aurorafs_writebuf::MAX_CHAIN_SLOTS", "aurorafs_writebuf::BUF_BYTES", "filesystem::vfs", "filesystem::vfs_ro", "gpt::Entry", "gpt::GptError", "gpt::Header", "gpt::Table", "gpt::crc32", "gpt::find_by_type", "gpt::find_esp", "gpt::parse_header", "gpt::protective_mbr", "gpt::scan", "gpt::ESP_TYPE_GUID", "gpt::MAX_ARRAY_BYTES", "gpt::MAX_ENTRIES", "gpt::MAX_ENTRY_BYTES", "vfs::AhciDisk", "vfs::SECTOR_BYTES", "fat32::FileCursor", "fat32::FsError", "fat32::FatType", "fat32::MAX_CLUSTERS_WALKED", "vfs_ro::open_node", "vfs_ro::open_node_entry", "vfs_ro::INODE_MAX", "vfs_ro::close_node", "vfs_ro::node_consistent", "vfs_ro::VfsNode", "vfs_ro::NodeError", "aurorafs::write_file", "aurorafs::write_file_ex", "aurorafs::WriteOutcome", "aurorafs::WRITE_BUFFER_PATH_BYTES", "aurorafs_writebuf::BufError", "aurorafs_writebuf::BUF_BYTES", "aurorafs_writebuf::PATH_BYTES", "vfs_ro::volume_fingerprint_pub", "vfs_ro::sb_slot_of", "fat32::FAT16_ENTRY_BYTES", "fs_open::DIRENT_RECORD_LEN", "fs_open::Opened", "fs_open::PORT", "fs_open::port", "fs_open::set_port", "fs_open::OPEN_READ_ONLY", "fs_open::OPEN_WRITE", "fs_rw::PORT", "filesystem::fs_rw", "fs_open::STAT_KIND_FILE", "fs_open::STAT_RECORD_LEN", "fs_open::dirent_record", "fs_open::open", "fs_open::stat_record", "vfs_ro::DirState", "fs_open::aurora_stat_record", "fs_open::aurora_dirent_record", "aurorafs::PORT", "aurorafs::open", "aurorafs::AuroraOpened", "aurorafs::AuroraCursor", "aurorafs::AuroraDirState", "aurorafs::AuroraEntry", "vfs_ro::Entry", "vfs_ro::PATH_MAX", "vfs_ro::ReadCursor", "vfs_ro::ReadOnlyFs", "vfs_ro::VfsError", "vfs_ro::read_disk", "vfs_ro::cache_invalidate", "vfs_ro::cache_stats", "vfs_ro::cache_clear", "vfs_ro::cached_read", "vfs_ro::read_disk_cached", "vfs_ro::seek_disk", "vfs_ro::write_at", "vfs_ro::create_in_dir", "vfs_ro::unlink_in_dir", "fs_rw::disk", "fs_rw::mount", "fs_open::OpenedNode", "fs_open::open_node_product", "vfs_ro::PATH_MAX", "fat32::EOC_MARKER", "fat32::FAT16_EOC_MARKER", "block_io::Budget", "block_io::read_checked", "block_io::TargetId", "block_io::DrainReport", "block_io::submit_for", "block_io::pending_for", "block_io::disk_queue_stats", "block_io::queue_clear_for", "block_io::disk_queue_clear", "block_io::drain_for", "block_notify::NOTIFY_SLOTS", "block_notify::NOTIFY_HEADER_BYTES", "block_notify::NOTIFY_RECORD_BYTES", "block_notify::NOTIFY_MAGIC", "block_notify::NOTIFY_VERSION", "block_notify::OFF_PRODUCER", "block_notify::OFF_CONSUMED", "block_notify::NotifyError", "block_notify::NotifyEndpoint", "block_notify::NotifyRecord", "block_notify::NotifyStats", "block_notify::install", "block_notify::endpoint", "block_notify::publish", "block_notify::next_to_write", "block_notify::mark_published", "block_notify::confirm_acked", "block_notify::invalidate", "block_notify::stats", "block_notify::reset_for_test", "initramfs::InitramfsError", "initramfs::EntryKind", "initramfs::Entry", "initramfs::Initramfs", "initramfs::File", "initramfs::mount_module", "initramfs::root", "vfs::Block", "vfs::BlockError", "vfs::AsyncBlock", "vfs::AdapterId", "vfs::IoLease", "vfs::IoRequest", "vfs::IoCompletion", "vfs::CancelResult", "vfs::FileStat", "vfs::Partition", "vfs::PartitionView", "vfs::DiskKey", "filesystem/part::PART_RECORD_LEN", "filesystem/part::PartError", "filesystem/part::PartInfo", "filesystem/part::part_read_block", "filesystem/part::part_read_from", "filesystem::part", "gpt::HEADER_LBA", "vfs_ro::dentry_stats", "vfs_ro::dentry_clear", "vfs_ro::DENTRY_MAX", "fsw_lock::lock", "vfs_ro::DirLoc", "vfs_ro::append_in_dir", "fs_rw::write_root_file", "root_arg::RootSelector", "root_arg::RootArgError", "root_arg::parse", "root_arg::format_partuuid", "root_arg::MAX_ROOT_CMDLINE_BYTES", "fs_open::root_part", "fs_open::set_root_part", "fs_open::RootApply", "fs_open::RootFailReason", "fs_open::apply_root_selector", "fs_open::boot_root_cmdline", "fs_open::fail_closed_root", "fs_open::with_mounted_fs", "fs_open::with_root_block", "fs_open::with_root_block", "root_arg::parse_w", "root_arg::ranges_overlap", "fs_open::w_port", "fs_open::w_part", "fs_open::set_w_target", "fs_open::WApply", "fs_open::WFailReason", "fs_open::fail_closed_w", "fs_open::apply_w_selector", "fs_open::boot_w_cmdline", "gpt::find_state_host_port", "gpt::state_window_free", "aurorafs::cache_file_read", "aurorafs::cache_file_write", "aurorafs::cursor_read_fresh", "fs_open::fsync_aurora_path", "aurorafs::NsError", "aurorafs::NsOp", "aurorafs::ns_apply", "aurorafs_writebuf::with_txn_lock", "aurorafs_writebuf::drop_entry", "aurorafs_writebuf::cached_read", "aurorafs_writebuf::cached_write", "aurorafs_writebuf::has_entry", "aurorafs_writebuf::MAX_CACHED_FILE_BYTES", "aurorafs::fsync_cached_file_on", "aurorafs::probe_aurorafs_volume", "root_arg::RootFsType", "root_arg::parse_root_fstype", "fs_open::root_is_aurora", "fs_open::apply_root_fstype", "fs_open::boot_root_fstype_cmdline", "fs_open::root_block_part_for", "fs_open::mount_volume", "fs_open::umount_volume", "fs_open::switch_root_volume", "fs_open::mount_open_inc", "fs_open::mount_open_inc_vol", "fs_open::mount_open_dec", "fs_open::MountError", ]
+public_api = ["filesystem::block_io", "filesystem::block_notify", "filesystem::fat32", "filesystem::fs_open", "filesystem::gpt", "filesystem::initramfs", "aurorafs_writebuf::MAX_CHAIN_SLOTS", "aurorafs_writebuf::BUF_BYTES", "filesystem::vfs", "filesystem::vfs_ro", "gpt::Entry", "gpt::GptError", "gpt::Header", "gpt::Table", "gpt::crc32", "gpt::find_by_type", "gpt::find_esp", "gpt::parse_header", "gpt::protective_mbr", "gpt::scan", "gpt::ESP_TYPE_GUID", "gpt::MAX_ARRAY_BYTES", "gpt::MAX_ENTRIES", "gpt::MAX_ENTRY_BYTES", "vfs::AhciDisk", "vfs::SECTOR_BYTES", "fat32::FileCursor", "fat32::FsError", "fat32::FatType", "fat32::MAX_CLUSTERS_WALKED", "fat32::MIN_CLUSTER", "fat32::Volume", "vfs_ro::lookup", "vfs_ro::open_node", "vfs_ro::open_node_entry", "vfs_ro::INODE_MAX", "vfs_ro::close_node", "vfs_ro::node_consistent", "vfs_ro::VfsNode", "vfs_ro::NodeError", "aurorafs::write_file", "aurorafs::write_file_ex", "aurorafs::WriteOutcome", "aurorafs::WRITE_BUFFER_PATH_BYTES", "aurorafs_writebuf::BufError", "aurorafs_writebuf::BUF_BYTES", "aurorafs_writebuf::PATH_BYTES", "vfs_ro::volume_fingerprint_pub", "vfs_ro::sb_slot_of", "fat32::FAT16_ENTRY_BYTES", "fs_open::DIRENT_RECORD_LEN", "fs_open::Opened", "fs_open::PORT", "fs_open::port", "fs_open::set_port", "fs_open::OPEN_READ_ONLY", "fs_open::OPEN_WRITE", "fs_rw::PORT", "filesystem::fs_rw", "fs_open::STAT_KIND_FILE", "fs_open::STAT_RECORD_LEN", "fs_open::dirent_record", "fs_open::open", "fs_open::stat_record", "vfs_ro::DirState", "fs_open::aurora_stat_record", "fs_open::aurora_dirent_record", "aurorafs::PORT", "aurorafs::open", "aurorafs::AuroraOpened", "aurorafs::AuroraCursor", "aurorafs::AuroraDirState", "aurorafs::AuroraEntry", "vfs_ro::Entry", "vfs_ro::PATH_MAX", "vfs_ro::ReadCursor", "vfs_ro::ReadOnlyFs", "vfs_ro::VfsError", "vfs_ro::read_disk", "vfs_ro::cache_invalidate", "vfs_ro::cache_stats", "vfs_ro::cache_clear", "vfs_ro::cached_read", "vfs_ro::read_disk_cached", "vfs_ro::seek_disk", "vfs_ro::write_at", "vfs_ro::create_in_dir", "vfs_ro::unlink_in_dir", "fs_rw::disk", "fs_rw::mount", "fs_open::OpenedNode", "fs_open::open_node_product", "vfs_ro::PATH_MAX", "fat32::EOC_MARKER", "fat32::FAT16_EOC_MARKER", "block_io::Budget", "block_io::read_checked", "block_io::TargetId", "block_io::DrainReport", "block_io::submit_for", "block_io::pending_for", "block_io::disk_queue_stats", "block_io::queue_clear_for", "block_io::disk_queue_clear", "block_io::drain_for", "block_notify::NOTIFY_SLOTS", "block_notify::NOTIFY_HEADER_BYTES", "block_notify::NOTIFY_RECORD_BYTES", "block_notify::NOTIFY_MAGIC", "block_notify::NOTIFY_VERSION", "block_notify::OFF_PRODUCER", "block_notify::OFF_CONSUMED", "block_notify::NotifyError", "block_notify::NotifyEndpoint", "block_notify::NotifyRecord", "block_notify::NotifyStats", "block_notify::install", "block_notify::endpoint", "block_notify::publish", "block_notify::next_to_write", "block_notify::mark_published", "block_notify::confirm_acked", "block_notify::invalidate", "block_notify::stats", "block_notify::reset_for_test", "initramfs::InitramfsError", "initramfs::EntryKind", "initramfs::Entry", "initramfs::Initramfs", "initramfs::File", "initramfs::mount_module", "initramfs::root", "vfs::Block", "vfs::BlockError", "vfs::AsyncBlock", "vfs::AdapterId", "vfs::IoLease", "vfs::IoRequest", "vfs::IoCompletion", "vfs::CancelResult", "vfs::FileStat", "vfs::Partition", "vfs::PartitionView", "vfs::DiskKey", "filesystem/part::PART_RECORD_LEN", "filesystem/part::PartError", "filesystem/part::PartInfo", "filesystem/part::part_read_block", "filesystem/part::part_read_from", "filesystem::part", "gpt::HEADER_LBA", "vfs_ro::dentry_stats", "vfs_ro::dentry_clear", "vfs_ro::DENTRY_MAX", "fsw_lock::lock", "vfs_ro::DirLoc", "vfs_ro::append_in_dir", "fs_rw::write_root_file", "root_arg::RootSelector", "root_arg::RootArgError", "root_arg::parse", "root_arg::format_partuuid", "root_arg::MAX_ROOT_CMDLINE_BYTES", "fs_open::root_part", "fs_open::set_root_part", "fs_open::RootApply", "fs_open::RootFailReason", "fs_open::apply_root_selector", "fs_open::boot_root_cmdline", "fs_open::fail_closed_root", "fs_open::with_mounted_fs", "fs_open::with_root_block", "fs_open::with_root_block", "root_arg::parse_w", "root_arg::ranges_overlap", "fs_open::w_port", "fs_open::w_part", "fs_open::set_w_target", "fs_open::WApply", "fs_open::WFailReason", "fs_open::fail_closed_w", "fs_open::apply_w_selector", "fs_open::boot_w_cmdline", "gpt::find_state_host_port", "gpt::state_window_free", "aurorafs::cache_file_read", "aurorafs::cache_file_write", "aurorafs::cursor_read_fresh", "fs_open::fsync_aurora_path", "aurorafs::NsError", "aurorafs::NsOp", "aurorafs::ns_apply", "aurorafs_writebuf::with_txn_lock", "aurorafs_writebuf::drop_entry", "aurorafs_writebuf::cached_read", "aurorafs_writebuf::cached_write", "aurorafs_writebuf::has_entry", "aurorafs_writebuf::MAX_CACHED_FILE_BYTES", "aurorafs::fsync_cached_file_on", "aurorafs::probe_aurorafs_volume", "root_arg::RootFsType", "root_arg::parse_root_fstype", "fs_open::root_is_aurora", "fs_open::apply_root_fstype", "fs_open::boot_root_fstype_cmdline", "fs_open::root_block_part_for", "fs_open::mount_volume", "fs_open::umount_volume", "fs_open::switch_root_volume", "fs_open::mount_open_inc", "fs_open::mount_open_inc_vol", "fs_open::mount_open_dec", "fs_open::MountError", ]
 allowed_callers = ["capability", "integration", "sched"]
 dependencies = [
   "arch", "sync", "driver", "sched", "once"]  # 第二十三片：initramfs 的只读根用 Once
@@ -1510,7 +1506,6 @@ public_api = [
   "mouse::pointer_speed_permille",
   "mouse::set_primary_button_left",
   "mouse::primary_button_left",
-  "mouse::set_bounds",
   "kbd::stats",
   "kbd::take_ui_key",
   "kbd::set_ui_capture",
@@ -1520,7 +1515,7 @@ public_api = [
   "input_event::KIND_MOVE",
   "input_event::KIND_CLICK",
 ]
-allowed_callers = ["integration", "sched", "display"]
+allowed_callers = ["integration", "sched"]
 dependencies = ["arch", "diagnostics", "irq", "memory", "pci", "sysctl"]
 forbidden_dependencies = ["storage", "capability"]
 known_violations = []
@@ -1864,7 +1859,7 @@ known_scc = [
 
 [baseline.ring_edge_sites]
   "time->sync" = 4
-  "driver->sync" = 12  # ADR-908：virtio_gpu 控制锁 RANK_GROW/OpenSpinLock 三处引用，9→12
+  "driver->sync" = 9
 "driver->network" = 2
   "network->sync" = 5
   "network->driver" = 12
@@ -1886,8 +1881,8 @@ known_scc = [
 "driver->arch" = 56
 "driver->boot" = 1
 "driver->irq" = 19
-"driver->memory" = 42  # ADR-882：ahci.rs 几何校验移除 mm::PAGE 引用，棘轮收紧 40→39；ADR-908：virtio_gpu/resource/transport 三处 mm::PAGE/ModuleId 引用，39→42
-"driver->pci" = 38  # ADR-908：virtio_gpu/transport 与 driver 入口新增三处 pci 引用，35→38
+"driver->memory" = 35  # VirtIO 复用 DriverCtx 的 PAGE
+"driver->pci" = 34
 "driver->time" = 22
   # ADR-791：+2（e1000 `bind` 记 obtained_us、`info()` 每次读实时 link 并算租约 age）。
 "irq->arch" = 29

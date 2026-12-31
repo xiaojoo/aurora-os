@@ -54,6 +54,12 @@ pub struct EnableInfo {
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "aui-pair-input")]
+pub(crate) fn enabled() -> bool {
+    ON.load(Ordering::Acquire)
+}
+
 /// 指针位置（屏幕像素）。初始在屏幕中心，由 `set_bounds` 在开启时定。
 static X: AtomicI32 = AtomicI32::new(0);
 static Y: AtomicI32 = AtomicI32::new(0);
@@ -345,20 +351,6 @@ pub fn isr() -> bool {
 /// 点击事件只在按下沿发一次，拖动的中间帧只能靠轮询这个状态。
 pub fn buttons() -> u8 {
     BTNS.load(Ordering::Relaxed)
-}
-
-/// ADR-908：分辨率变更同步（显示输出切换/GPU 模式自报与 Limine 帧缓冲不同的大小）。
-/// 只改边界并把现有位置夹回新边界；不重启 IRQ，也不丢按键状态。
-pub fn set_bounds(w: u32, h: u32) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    W.store(w, Ordering::Relaxed);
-    H.store(h, Ordering::Relaxed);
-    let x = clamp(X.load(Ordering::Relaxed), w.saturating_sub(PTR_W - 1));
-    let y = clamp(Y.load(Ordering::Relaxed), h.saturating_sub(PTR_H - 1));
-    X.store(x, Ordering::Relaxed);
-    Y.store(y, Ordering::Relaxed);
 }
 
 /// 指针位置与"有没有动过"（画面侧每帧读）。

@@ -408,6 +408,8 @@ extern "C" fn after_stack_relocated(_: usize) -> ! {
     // S6c：键盘在 ACPI/MADT 之后开（要查 IRQ1 的 GSI），在 ktests 之前（用例可能要用它）
     #[cfg(feature = "ps2-kbd")]
     stage_keyboard();
+    #[cfg(all(feature = "framebuffer", feature = "virtio-gpu"))]
+    display::output::start();
     #[cfg(feature = "ps2-mouse")]
     stage_mouse();
     stage_fault_injections();
@@ -448,7 +450,7 @@ fn stage_fbcon_tail(total: usize, failed: usize, table_invalid: bool) {
 /// 取样式的一帧：填充图案 + 演示一次滚动 + 镜像最后几行 + 落冻结闸门（§242/§245 的判据靶子）。
 #[cfg(all(feature = "framebuffer", not(feature = "fbcon-live")))]
 fn fbcon_test_pattern(total: usize, failed: usize, table_invalid: bool) {
-    let Ok(f) = crate::frame::Frame::init() else {
+    let Ok(f) = crate::frame::Frame::output() else {
         crate::log_warn!("fbcon: tail 阶段拿不到帧缓冲");
         return;
     };
@@ -518,21 +520,20 @@ fn stage_mouse() {
         crate::log_warn!("mouse: 没有 MADT，IRQ12 无从路由");
         return;
     };
-    // ADR-908：鼠标准界来自统一显示输出（GPU 模式优先、否则 Frame/回退），
-    // 不再直接依赖 Limine 帧缓冲；后续分辨率变化用 `mouse::set_bounds` 同步。
-    let Some((w, h, _)) = crate::display::output::geometry() else {
-        crate::log_warn!("mouse: 没有可用显示几何，指针位置无从限定");
+    let Ok(frame) = crate::frame::Frame::output() else {
+        crate::log_warn!("mouse: 没有帧缓冲信息，指针位置无从限定");
         return;
     };
-    match crate::mouse::enable(&m, w, h) {
+    let (width, height, _) = frame.geom();
+    match crate::mouse::enable(&m, width as u32, height as u32) {
         Ok(i) => crate::log_info!(
             "mouse: 已开 IRQ={} 命令字节=0x{:02X}->0x{:02X} 设备ACK=0x{:02X} 屏幕={}x{} 设备ID=0x{:02X}",
             crate::mouse::MOUSE_IRQ,
             i.cmd_before,
             i.cmd_after,
             i.dev_ack,
-            w,
-            h,
+            width,
+            height,
             i.dev_id
         ),
         Err(e) => crate::log_warn!("mouse: 开启失败 —— {:?}", e),
@@ -547,7 +548,7 @@ fn stage_mouse() {
 #[cfg(feature = "framebuffer")]
 fn stage_framebuffer() {
     use crate::frame::Frame;
-    let f = match Frame::init() {
+    let f = match Frame::output() {
         Ok(f) => f,
         Err(e) => {
             // 不吞错、也不"没有画面就当没事"：这一档没成立就要在串口上看见具体成因。
@@ -556,24 +557,26 @@ fn stage_framebuffer() {
         }
     };
     let (w, h, pitch) = f.geom();
-    let (pa, len, lva, ours) = f.addrs();
-    let (is_hhdm, is_ours, is_mapped_here) = f.limine_relation();
-    crate::log_info!(
-        "frame: 几何 宽={} 高={} pitch={} bpp=32 掩码(尺寸,移位)=红{:?} 绿{:?} 蓝{:?}",
-        w, h, pitch, f.masks()[0], f.masks()[1], f.masks()[2]
-    );
-    // 这一行是本片真正要的那个数：Limine 给的地址与 HHDM+pa、与我们自己映射的 VA 各是什么关系。
-    // 不写死结论——先把它打出来，让"Limine 已给 framebuffer 能直接用"这句话被实测处置。
-    crate::log_info!(
-        "frame: 地址 memmap基址={:#x} 长度={:#x} limine={:#x} 我们的窗口={:#x} limine==HHDM+pa={} limine==我们的窗口={} 在我们页表里映着={}",
-        pa, len, lva, ours, is_hhdm, is_ours, is_mapped_here
-    );
-    let leaf = mm::leaf_value(ours).unwrap_or(0);
-    let wc_mapped = (leaf & (1 << 3)) != 0 && (leaf & (1 << 7)) != 0 && (leaf & (1 << 4)) == 0;
-    crate::log_info!(
-        "frame: 缓存模式={} leaf={:#x}（帧缓冲 PAT5=WC，其余 MMIO 仍 UC-）",
-        if wc_mapped { "WC-写合并" } else { "UC-设备" }, leaf
-    );
+    if !display::output::is_gpu() {
+        let (pa, len, lva, ours) = f.addrs();
+        let (is_hhdm, is_ours, is_mapped_here) = f.limine_relation();
+        crate::log_info!(
+            "frame: 几何 宽={} 高={} pitch={} bpp=32 掩码(尺寸,移位)=红{:?} 绿{:?} 蓝{:?}",
+            w, h, pitch, f.masks()[0], f.masks()[1], f.masks()[2]
+        );
+        // 这一行是本片真正要的那个数：Limine 给的地址与 HHDM+pa、与我们自己映射的 VA 各是什么关系。
+        // 不写死结论——先把它打出来，让"Limine 已给 framebuffer 能直接用"这句话被实测处置。
+        crate::log_info!(
+            "frame: 地址 memmap基址={:#x} 长度={:#x} limine={:#x} 我们的窗口={:#x} limine==HHDM+pa={} limine==我们的窗口={} 在我们页表里映着={}",
+            pa, len, lva, ours, is_hhdm, is_ours, is_mapped_here
+        );
+        let leaf = mm::leaf_value(ours).unwrap_or(0);
+        let wc_mapped = (leaf & (1 << 3)) != 0 && (leaf & (1 << 7)) != 0 && (leaf & (1 << 4)) == 0;
+        crate::log_info!(
+            "frame: 缓存模式={} leaf={:#x}（帧缓冲 PAT5=WC，其余 MMIO 仍 UC-）",
+            if wc_mapped { "WC-写合并" } else { "UC-设备" }, leaf
+        );
+    }
     // `fbcon-live` 是**终端**：不画测试图案。它会在开场被终端清屏覆盖，
     // 但在那之前（ktests 与 init 启动的几秒里）用户看到的就是下面那三条红绿蓝色带
     // —— 用户两次截图都在问这件事（§250/§251）。取样式变体（framebuffer / fbcon-mirror）照旧画。
@@ -585,6 +588,10 @@ fn stage_framebuffer() {
     {
     if let Err(e) = f.draw_test_pattern() {
         crate::log_warn!("frame: 画图案失败 —— {:?}", e);
+        return;
+    }
+    if let Err(e) = f.present_checked() {
+        crate::log_warn!("frame: 图案提交失败 {:?}", e);
         return;
     }
     // 写后读回：只证明"我们写的字节还在我们映射的窗口里"，**不**证明设备显示出来了。
@@ -1516,7 +1523,15 @@ fn run_ktests_and_finish() -> ! {
     // "返回 prev 让 Done 任务永远占着 CPU"，而是切到 idle ⇒ reap 收得到那个槽（ADR-051）。
     let idle_ok = sched::init_idle();
     crate::log_info!("sched idle: 登记={} 下标={}", idle_ok, sched::idle_of(cpu::BSP_SLOT));
-    #[cfg(feature = "live-iso")]
+    #[cfg(feature = "aui-pair-input")]
+    {
+        let _ = calibrate_clock_once();
+        if let Err(reason) = ktests::pair_input() {
+            crate::log_warn!("双窗交互退出 {:?}", reason);
+        }
+        trap::halt_forever()
+    }
+    #[cfg(all(feature = "live-iso", not(feature = "aui-pair-input")))]
     {
         live_boot();
     }
@@ -1631,12 +1646,7 @@ impl aui_core::PixelTarget for FrameTarget<'_> {
         if x0 >= x1 {
             return;
         }
-        let packed = self.frame.packed(rgba & 0x00FF_FFFF);
-        let mut x = x0;
-        while x < x1 {
-            let _ = self.frame.put_raw(u64::from(x), u64::from(y), packed);
-            x += 1;
-        }
+        let _ = self.frame.fill_span(x0, y, x1 - x0, rgba);
     }
 
     fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
@@ -1950,6 +1960,60 @@ fn apply_kernel_fs_snapshot(desktop: &mut aui_desktop::Desktop) -> aui_desktop::
             upd
         }
     }
+}
+
+/// 只向 /w 新建编辑器副本。锁覆盖查重、空间预检、写入、同步和独立回读。
+/// FAT32 没有可靠的替换事务，不删除既有文件。设备出错时新副本可能不完整。
+#[cfg(feature = "desktop-ui")]
+#[inline(never)]
+fn save_editor_copy(copy: &mut aui_desktop::EditorSave<'_>) -> Result<(), aui_desktop::EditorSaveError> {
+    use aui_desktop::EditorSaveError as Error;
+    use crate::filesystem::{fat32, fs_rw, fsw_lock, vfs_ro};
+    use vfs_ro::VfsError;
+
+    let _guard = fsw_lock::lock().ok_or(Error::Unavailable)?;
+    let disk = fs_rw::disk();
+    let volume = fat32::Volume::mount(disk).map_err(|_| Error::Unavailable)?;
+    let v = &volume.bpb;
+    if v.fat_type != fat32::FatType::Fat32 {
+        return Err(Error::Unavailable);
+    }
+    match vfs_ro::lookup(disk, v, copy.path()) {
+        Ok(_) => return Err(Error::Exists),
+        Err(VfsError::NotFound) => {}
+        Err(_) => return Err(Error::Io),
+    }
+    // append_in_dir 在整次追加成功后才写首簇。预先按分配器的范围核实空闲簇，
+    // 防止写到中途才发现空间不足，留下没有目录项引用的簇链。
+    let mut need = copy.bytes().len().div_ceil(v.cluster_bytes);
+    for c in fat32::MIN_CLUSTER..=v.max_good_cluster {
+        if need == 0 || u64::from(c - fat32::MIN_CLUSTER) >= v.clusters {
+            break;
+        }
+        if volume.fat_next(c).map_err(|_| Error::Io)? == 0 {
+            need -= 1;
+        }
+    }
+    if need != 0 {
+        return Err(Error::NoSpace);
+    }
+    let name = copy.name().as_bytes();
+    vfs_ro::create_in_dir(disk, v, v.root_cluster, name).map_err(|e| match e {
+        VfsError::AlreadyExists => Error::Exists,
+        VfsError::DirFull => Error::NoSpace,
+        _ => Error::Io,
+    })?;
+    let written = vfs_ro::append_in_dir(disk, v, v.root_cluster, name, copy.bytes())
+        .map_err(|_| Error::Io)?;
+    disk.flush().map_err(|_| Error::Io)?;
+
+    // 重新挂载。裸 lookup 与 read_disk 均不走目录项或内容缓存，包括空文件。
+    let reopened = fs_rw::mount().map_err(|_| Error::Io)?;
+    let entry = vfs_ro::lookup(disk, &reopened.bpb(), copy.path()).map_err(|_| Error::Io)?;
+    let mut cursor = reopened.open(&entry).map_err(|_| Error::Io)?;
+    copy.verify(written, |buf| {
+        vfs_ro::read_disk(disk, &mut cursor, buf).map_err(|_| Error::Io)
+    })
 }
 
 /// ADR-838：文件管理器发来的 `/w` 可写卷动作 → 内核 FAT32 8.3 写原语，成功后回填快照。
@@ -2283,8 +2347,14 @@ fn desktop_editor_handle(
         desktop.fail_editor_file(req, msg)
     };
     let disk = AhciDisk { port: crate::filesystem::fs_open::PORT };
-    let fs = match ReadOnlyFs::mount(&disk) {
+    let mounted = if desktop.editor_on_data_volume() {
+        crate::filesystem::fs_rw::mount()
+    } else {
+        ReadOnlyFs::mount(&disk)
+    };
+    let fs = match mounted {
         Ok(fs) => fs,
+        Err(_) if desktop.editor_on_data_volume() => return fail(desktop, "可写卷 /w 未挂载"),
         Err(_) => return fail(desktop, "只读卷：无法挂载根卷"),
     };
     let root = fs.root();
@@ -2405,10 +2475,15 @@ fn desktop_editor_handle(
                 Err(_) => return fail(desktop, "只读卷：读取失败"),
             }
         }
+        if n != size as usize {
+            return fail(desktop, "读取失败：文件不完整");
+        }
         match core::str::from_utf8(&buf[..n]) {
             Ok(s) => {
                 let up = desktop.apply_editor_file(req, s);
-                crate::log_info!("desktop-ui: 编辑器已打开 {}（{} 字节，只读=true）", name, n);
+                if !desktop.editor_on_data_volume() {
+                    crate::log_info!("desktop-ui: 编辑器已打开 {}（{} 字节，只读=true）", name, n);
+                }
                 up
             }
             Err(_) => fail(desktop, "文件不是 UTF-8 文本"),
@@ -2441,8 +2516,14 @@ fn desktop_editor_page_handle(
         desktop.note_editor_page_failure(msg)
     };
     let disk = AhciDisk { port: crate::filesystem::fs_open::PORT };
-    let fs = match ReadOnlyFs::mount(&disk) {
+    let mounted = if desktop.editor_on_data_volume() {
+        crate::filesystem::fs_rw::mount()
+    } else {
+        ReadOnlyFs::mount(&disk)
+    };
+    let fs = match mounted {
         Ok(fs) => fs,
+        Err(_) if desktop.editor_on_data_volume() => return fail(desktop, "可写卷 /w 未挂载"),
         Err(_) => return fail(desktop, "分页失败：无法挂载根卷"),
     };
     let root = fs.root();
@@ -4305,9 +4386,54 @@ mod term_cli {
     }
 }
 
+// 64×64 ARGB 暂存占 16 KiB。只在换形时进这个独立栈帧，移动不分配也不重传。
+#[cfg(all(feature = "desktop-ui", feature = "virtio-gpu"))]
+#[inline(never)]
+fn upload_desktop_cursor(desktop: &aui_desktop::Desktop, x: u16, y: u16) -> Result<(), frame::FrameError> {
+    let mut image = [0u32; 4096];
+    desktop.render_cursor(&mut image);
+    display::output::cursor(x, y, Some(&image))
+}
+
+#[cfg(all(feature = "desktop-ui", feature = "virtio-gpu"))]
+type DesktopCursor = (u16, u16, aui_desktop::CursorKind);
+
+/// 控件在重绘时登记命中，故提交完绘制后才读形状。返回 None 表示本次启动改用软件指针。
+#[cfg(all(feature = "desktop-ui", feature = "virtio-gpu"))]
+fn sync_desktop_cursor(
+    desktop: &mut aui_desktop::Desktop,
+    target: &mut FrameTarget<'_>,
+    previous: Option<DesktopCursor>,
+    control_busy: bool,
+) -> Option<DesktopCursor> {
+    let (x, y, shape) = desktop.cursor_state();
+    // A shape change needs controlq. Defer the entire UPDATE, including
+    // its position, so the new hotspot and shape arrive in one receipt.
+    // Ordinary motion continues to use the independent cursorq.
+    if control_busy && previous.is_some_and(|p| p.2 != shape) {
+        return previous;
+    }
+    if previous == Some((x, y, shape)) {
+        return previous;
+    }
+    let submitted = if previous.is_some_and(|p| p.2 == shape) {
+        display::output::cursor(x, y, None)
+    } else {
+        upload_desktop_cursor(desktop, x, y)
+    };
+    if submitted.is_err() {
+        // output::cursor 已尝试隐藏硬件指针。同一帧补绘软件指针，不再重试故障队列。
+        if let Some(clip) = desktop.set_hardware_cursor(false).bounds() {
+            desktop.render(target, clip);
+        }
+        return None;
+    }
+    Some((x, y, shape))
+}
+
 #[cfg(feature = "desktop-ui")]
 fn desktop_ui_loop() -> bool {
-    let mut frame = match crate::frame::Frame::init() {
+    let mut frame = match crate::frame::Frame::output() {
         Ok(f) => f,
         Err(e) => {
             crate::log_warn!("desktop-ui: 拿不到帧缓冲（{:?}）⇒ 回退文本产品档", e);
@@ -4316,12 +4442,6 @@ fn desktop_ui_loop() -> bool {
     };
     let db = frame.enable_double_buffer();
     let (fw, fh, _pitch) = frame.geom();
-    // ADR-908：分辨率同步——显示输出几何（GPU/Frame）变化时把鼠标准界跟到同一尺寸。
-    if let Some((mw, mh)) = crate::display::output::sync_mouse_bounds() {
-        if (u64::from(mw), u64::from(mh)) != (fw, fh) {
-            crate::log_info!("desktop-ui: 分辨率先行同步 {}x{}（Frame 仍为 {}x{}）", mw, mh, fw, fh);
-        }
-    }
     let w = fw.min(u64::from(u16::MAX)) as u16;
     let h = fh.min(u64::from(u16::MAX)) as u16;
     if w == 0 || h == 0 {
@@ -4442,11 +4562,29 @@ fn desktop_ui_loop() -> bool {
         h,
         db
     );
-    {
-        let mut target = FrameTarget { frame: &frame, w, h };
-        desktop.render(&mut target, aui_desktop::rect(0, 0, w, h));
+    let mut target = FrameTarget { frame: &frame, w, h };
+    #[cfg(feature = "virtio-gpu")]
+    let use_cursor = display::output::is_gpu();
+    #[cfg(feature = "virtio-gpu")]
+    let _ = desktop.set_hardware_cursor(use_cursor); // 首帧全屏重绘已覆盖切换区域。
+    desktop.render(&mut target, aui_desktop::rect(0, 0, w, h));
+    #[cfg(feature = "virtio-gpu")]
+    let mut cursor = if use_cursor {
+        sync_desktop_cursor(&mut desktop, &mut target, None, false)
+    } else {
+        None
+    };
+    if let Err(e) = frame.present_checked() {
+        crate::log_warn!("desktop-ui: present failed {:?}", e);
+        return false;
     }
-    frame.present();
+    let mut presenter = match frame::DesktopPresenter::new(&frame) {
+        Ok(presenter) => presenter,
+        Err(e) => {
+            crate::log_warn!("desktop-ui: present failed {:?}", e);
+            return false;
+        }
+    };
     // 桌面独占字符环：Esc/Enter 留在环里（不落 UI 单槽），Ctrl+C/V/X 也不被终端快捷键旁路。
     crate::kbd::set_ui_capture(false);
     crate::kbd::set_shortcut_capture(false);
@@ -4461,13 +4599,31 @@ fn desktop_ui_loop() -> bool {
     let mut first_dirty_logged = false;
     loop {
         // 一帧窗口（约 16 ms）：必须开中断自旋，否则 IRQ1/IRQ12 进不来。
-        apic::with_interrupts(|| {
+        let progress = apic::with_interrupts(|| -> Result<(), frame::FrameError> {
             let t0 = tsc::now();
             let span = clock::window_cycles(1);
-            while tsc::now().wrapping_sub(t0) < span {
+            // One nonblocking probe per slice of the existing input window.
+            // A busy device cannot extend this loop or stall the next paint.
+            #[cfg(feature = "gpu-async")]
+            let mut next_poll = 0;
+            loop {
+                let elapsed = tsc::now().wrapping_sub(t0);
+                if elapsed >= span {
+                    break;
+                }
+                #[cfg(feature = "gpu-async")]
+                if presenter.pending() && elapsed >= next_poll {
+                    presenter.poll()?;
+                    next_poll = elapsed.saturating_add((span / 128).max(1));
+                }
                 core::hint::spin_loop();
             }
+            Ok(())
         });
+        if let Err(e) = progress {
+            crate::log_warn!("desktop-ui: present failed {:?}", e);
+            return false;
+        }
         let mut dirty = aui_desktop::Update::none();
         // 指针位置 + 左键按住状态（标题栏拖动靠"按住"这一格）。
         let (mx, my) = crate::mouse::pos();
@@ -4475,15 +4631,8 @@ fn desktop_ui_loop() -> bool {
         let py = my.clamp(0, i32::from(h) - 1) as u16;
         let buttons = crate::mouse::buttons();
         let left = buttons & 0x01 != 0;
-        if (mx, my) != last_ptr || left != last_left {
-            dirty.merge(desktop.on_pointer_move(px, py, left));
-            // ADR-908：GPU 硬件光标接管移动；失败时保持既有行为（无硬件光标即不画软件箭头）。
-            let _ = crate::display::output::cursor_update(px as u32, py as u32);
-            last_ptr = (mx, my);
-            last_left = left;
-        }
-        // 鼠标点击松开当拍补一次非按下指针移动：同帧内完成按下+松开时，
-        // 避免图标拖动候选/窗口拖动因错过抬起沿而悬空，并刷新点击后的指针形态。
+        // 单槽点击保存按下沿坐标，pos() 却可能已是本拍拖动终点。先建立拖动锚，
+        // 再分发当前坐标和按键状态；同拍松开也要消掉拖动候选。
         let mut click_handled = false;
         while let Some((cx, cy)) = crate::mouse::take_click() {
             let x = cx.clamp(0, i32::from(w) - 1) as u16;
@@ -4491,8 +4640,10 @@ fn desktop_ui_loop() -> bool {
             dirty.merge(desktop.on_click(x, y));
             click_handled = true;
         }
-        if click_handled && !left {
-            dirty.merge(desktop.on_pointer_move(px, py, false));
+        if click_handled || (mx, my) != last_ptr || left != last_left {
+            dirty.merge(desktop.on_pointer_move(px, py, left));
+            last_ptr = (mx, my);
+            last_left = left;
         }
         while let Some((cx, cy)) = crate::mouse::take_right_click() {
             let x = cx.clamp(0, i32::from(w) - 1) as u16;
@@ -4533,11 +4684,16 @@ fn desktop_ui_loop() -> bool {
             dirty.merge(desktop.on_wheel(wheel));
         }
         // 键盘字符环全归桌面（本档不起 shell 用户任务，不存在竞争者）。
-        while let Some(c) = crate::kbd::read_char() {
-            dirty.merge(desktop.on_key(c));
+        // 文件窗口按字符入环顺序处理带修饰的 Tab，弹层和输入框由 files_list_active 判定。
+        while let Some((c, tab_mods)) = crate::kbd::read_char_with_tab_modifiers() {
+            if tab_mods != 0 && desktop.focused_app() == Some(aui_desktop::App::Files) {
+                dirty.merge(desktop.on_ui_key(aui_desktop::settings_access::UI_TAB | tab_mods));
+            } else {
+                dirty.merge(desktop.on_key(c));
+            }
         }
         // ADR-814：方向键 / Home / End / PageUp / PageDown / Delete（带 Shift/Ctrl 修饰位）
-        // 走 UI 单槽，送进 AUI 桌面（仅编辑器聚焦时生效）。
+        // 走 UI 单槽，由 AUI 按当前焦点分派。
         while let Some(k) = crate::kbd::take_ui_key() {
             dirty.merge(desktop.on_ui_key(k));
         }
@@ -4558,6 +4714,10 @@ fn desktop_ui_loop() -> bool {
         // ADR-838：文件管理器对 `/w` 可写卷的新建/删除动作交给内核 FAT32 写原语。
         while let Some(action) = desktop.take_files_action() {
             dirty.merge(apply_kernel_files_action(&mut desktop, action));
+        }
+        if let Some(upd) = desktop.service_editor_save(save_editor_copy) {
+            dirty.merge(upd);
+            dirty.merge(apply_kernel_fs_snapshot(&mut desktop));
         }
         dirty.merge(desktop.tick(clock::uptime_micros()));
         // 每秒把真实 CPU 在线数 / 物理帧账本回填到系统诊断页，替换设计稿占位值。
@@ -4617,19 +4777,30 @@ fn desktop_ui_loop() -> bool {
                 },
             }
         }
-        if !dirty.is_empty() {
-            let mut i = 0usize;
-            while i < dirty.len() {
-                if let Some(r) = dirty.get(i) {
-                    let mut target = FrameTarget { frame: &frame, w, h };
-                    desktop.render(&mut target, r);
-                }
-                i += 1;
+        for i in 0..dirty.len() {
+            if let Some(r) = dirty.get(i) {
+                desktop.render(&mut target, r);
             }
-            frame.present();
-            if !first_dirty_logged {
+        }
+        // 纯移动不产生桌面脏区，也必须发 MOVE。只在回退补绘时额外提交桌面。
+        #[cfg(feature = "virtio-gpu")]
+        let cursor_redrawn = if cursor.is_some() {
+            cursor = sync_desktop_cursor(&mut desktop, &mut target, cursor, presenter.pending());
+            cursor.is_none()
+        } else {
+            false
+        };
+        #[cfg(not(feature = "virtio-gpu"))]
+        let cursor_redrawn = false;
+        match presenter.present(!dirty.is_empty() || cursor_redrawn) {
+            Ok(true) if !first_dirty_logged => {
                 first_dirty_logged = true;
                 crate::log_info!("desktop-ui: 首帧脏矩形提交 n={}", dirty.len());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                crate::log_warn!("desktop-ui: present failed {:?}", e);
+                return false;
             }
         }
     }
@@ -6245,7 +6416,7 @@ struct LiveTerm {
 #[cfg(feature = "fbcon-live")]
 impl LiveTerm {
     fn open() -> Option<Self> {
-        let mut frame = match crate::frame::Frame::init() {
+        let mut frame = match crate::frame::Frame::output() {
             Ok(f) => f,
             Err(e) => {
                 crate::log_warn!("fbcon-live: 拿不到帧缓冲（{:?}）⇒ 画面不会有内容", e);
@@ -6255,7 +6426,6 @@ impl LiveTerm {
         // S9k：活终端开双缓冲——整帧先画进离屏 buffer，tick 末尾一次 present 上屏，
         // 单缓冲"边画边扫描"的闪烁（加标签/重画整条）由此根治。几何超容量时自动退回直写。
         let db = frame.enable_double_buffer();
-        let _ = crate::display::output::sync_mouse_bounds();
         crate::log_info!("fbcon-live: 双缓冲={}", db);
         let Some(term) = crate::fbcon::Term::new(&frame) else {
             crate::log_warn!("fbcon-live: 几何放不下终端栅格 ⇒ 画面不会有内容");
@@ -9275,13 +9445,6 @@ impl LiveTerm {
         if self.ptr == Some((px, py)) {
             return;
         }
-        // ADR-908：GPU 硬件光标接管时，设备自身画/移动光标；不往 back buffer 写软件箭头，
-        // 也不需要旧位置的像素恢复（设备光标不破坏扫描内容）。
-        if px >= 0 && py >= 0 && crate::display::output::cursor_update(px as u32, py as u32) {
-            self.ptr = Some((px, py));
-            self.paints.1 += 1;
-            return;
-        }
         self.ptr_erase();
         let (fw, fh, _) = self.frame.geom();
         for r in 0..16usize {
@@ -9301,11 +9464,6 @@ impl LiveTerm {
     }
 
     fn ptr_erase(&mut self) {
-        // ADR-908：硬件光标模式下 back buffer 里没有软件箭头的像素，无需擦除。
-        if crate::display::output::hardware_cursor_active() {
-            self.ptr = None;
-            return;
-        }
         let Some((px, py)) = self.ptr.take() else { return };
         let (fw, fh, _) = self.frame.geom();
         for r in 0..16usize {

@@ -150,14 +150,6 @@ expires = "永久：探针的用途就是发向量指令，去掉它就没有被
 # 生命周期：所有权 `forget` 给 QEMU 的扫描器，不释放。并发：只在首次 init 调一次。
 U2 = 1
 
-[modules."display/submit"]
-# ADR-362：`surface_pixel` 从表面的物理页读一个 u32（经 HHDM）。
-# 指针来源：`surface::seg_at` 给出的段基页 + 段内偏移，本函数自己核对过
-# (x,y) 落在 info.width/height 之内、页号落在 segs_len 之内。
-# 生命周期：表面对象由调用方持句柄，读发生在句柄有效期内。
-# 对齐：off 按 u32 对齐（stride 与 x*4 都是 4 的倍数）。并发：只读，无写入。
-U2 = 2
-
 [modules."ktests/display/mod"]
 # ADR-352 §2.6：`t_surface_map` 证"表面页可读写"——写一个魔数再读回，
 # 走的是 HHDM 映射（启动期建立、覆盖全部物理内存），只碰刚由本用例创建的那一页。
@@ -461,7 +453,8 @@ U5 = 9
 # aurora_store +U5 2、storeprobe +U5 1；total 737→749、U1 161→163、U5 265→275。
 # 2026-12-29 ADR-903（S2.4 续）：user/runtime +U5 2（getcwd 128/chdir 129 syscall 调用块）；
 # total 749→751、U5 275→277。
-total = 751
+# 2026-12-30 G5：display/submit 的表面读取与测试填色改经 MmioWindow，U2 177→175、总计 751→749。
+total = 749
 # 2026-12-15 ADR-760 第四十一片：sched/user U4 8 → 0、U5 6 → 5，total 708 → 699。
 # 两簇都是"同一个形状又写了一遍"，不是新算法：
 #   ① `PROG: AtomicU64` + `ProgCell(UnsafeCell<Option<UserProg>>)`（1 处 `unsafe impl Sync`
@@ -522,7 +515,7 @@ U1 = 163
 # 2026-12-26 ADR-863：dyntable +U2 1（BootSlice::get）；U2 163→164。
 # 2026-12-26 ADR-864：memory/mm +U2 2（per-CPU 缓存位的置位/读取）；U2 164→166。
 # 2026-12-29 ADR-894：memory/mm +U2 5（填页视图/清零/executable/mprotect_range/lazy_release AS）；U2 172→177。
-U2 = 177
+U2 = 175
 U3 = 2
 # 2026-12-14 ADR-760 第十七片：irq/mod 9 → 0（见上）。
 # 第十八片：driver/mod 17 → 0（见上）。
@@ -749,6 +742,10 @@ U2 = 5
 
 [modules."sched/mod"]
 U1 = 7
+# ADR-274/870：write_blocked_register 复用原 set_thread_arg 的 U2 写点。
+# spawn_user_inner 在任务内核栈顶构造 8 字节对齐的 TrapFrame。持 RUNQ、用户任务
+# 仍为 Blocked 时，仅写帧内一个 u64。正常启动写 rdi，尚未运行且 SIGKILL 待处理
+# 时写 rip 指向 ADR-075 的共享跳板。发布 Runnable 前结束访问，回收同锁互斥。
 # U2 8 → 10（ADR-760 第三十片）：`stack_fill` 的 `write_bytes` 与 `stack_used` 的
 # `from_raw_parts` 各一处。**临时量测代码**，`STACK_PAGES` 定稿后删除。
 # 2026-12-14 ADR-760 第三十二片（**第二次记账上升**）：U1 4 → 5、U2 10 → 11，total 729 → 731。

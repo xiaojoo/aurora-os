@@ -102,8 +102,7 @@ pub fn corner_inset(rect: Rect, radius: Px, row: Px) -> Px {
 ///
 /// **v1 诚实边界**：硬边，不做覆盖率抗锯齿（见 `DrawCmd::RoundRect` 的文档）。
 ///
-/// 返回**真正写入的像素数**（每行收缩后的交集宽度之和），让调用方（`aui-render` 的
-/// `ExecStats::pixels`）能精确统计，不用自己重新推导一遍"收缩了多少"。
+/// 返回收缩后落入目标可写范围的像素数，按 [`PixelTarget::writable_span`] 逐行统计。
 pub fn fill_round_rect<T: PixelTarget>(target: &mut T, rect: Rect, radius: Px, rgba: u32) -> u64 {
     if rect.w.0 == 0 || rect.h.0 == 0 {
         return 0;
@@ -117,8 +116,11 @@ pub fn fill_round_rect<T: PixelTarget>(target: &mut T, rect: Rect, radius: Px, r
         let x0 = rect.origin.x.0.saturating_add(inset);
         let x1 = rect.origin.x.0.saturating_add(rect.w.0).saturating_sub(inset);
         if x1 > x0 {
-            target.fill_span(rect.origin.y.0.saturating_add(row), x0, x1, rgba);
-            written = written.saturating_add((x1 - x0) as u64);
+            let y = rect.origin.y.0.saturating_add(row);
+            if let Some((a, b)) = target.writable_span(y, x0, x1) {
+                written += u64::from(b - a);
+            }
+            target.fill_span(y, x0, x1, rgba);
         }
         row += 1;
     }
@@ -1733,7 +1735,7 @@ pub fn layout_stack(avail: Rect, pad: Padding, children: &[Child]) -> Result<Pla
 
 /// **ADR-465**：一块位图。像素归调用方所有，本结构**只引用**。
 ///
-/// 与 [`MemoryTarget`] 同形（那一个在 `aui-render` 里，这一个在这里因为
+/// 与 `MemoryTarget` 同形（那一个在 `aui-render` 里，这一个在这里因为
 /// `DrawCmd::Blit` 要能指向它）。
 ///
 /// **`stride` 是每行像素数**（不是字节数），与 `MemoryTarget::new` 的参数同义。
@@ -1750,14 +1752,19 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    /// 读一个像素；越界返回 `None`。
-    pub fn pixel(&self, x: u16, y: u16) -> Option<u32> {
-        if x >= self.width || y >= self.height {
+    /// 第 `y` 行可读的像素，排除行尾填充。末行可能截短，步长小于宽度的图像无效。
+    pub fn row(&self, y: u16) -> Option<&'a [u32]> {
+        if y >= self.height || self.stride < usize::from(self.width) {
             return None;
         }
-        let row = (y as usize).checked_mul(self.stride)?;
-        let idx = row.checked_add(x as usize)?;
-        self.pixels.get(idx).copied()
+        let start = usize::from(y).checked_mul(self.stride)?;
+        let rest = self.pixels.get(start..)?;
+        Some(&rest[..rest.len().min(usize::from(self.width))])
+    }
+
+    /// 读一个像素；越界返回 `None`。
+    pub fn pixel(&self, x: u16, y: u16) -> Option<u32> {
+        self.row(y)?.get(usize::from(x)).copied()
     }
 }
 
@@ -1809,6 +1816,15 @@ pub enum DrawCmd {
 pub trait PixelTarget {
     /// 目标尺寸。
     fn size(&self) -> (Px, Px);
+
+    /// 返回 `[x0, x1)` 与目标可写区域的非空交集。默认仅检查尺寸；
+    /// 裁剪包装或短缓冲目标可进一步缩小范围。这里只描述几何，不确认后端提交。
+    fn writable_span(&self, y: u16, x0: u16, x1: u16) -> Option<(u16, u16)> {
+        let (w, h) = self.size();
+        let end = x1.min(w.0);
+        (y < h.0 && x0 < end).then_some((x0, end))
+    }
+
     /// 填一条扫描线段。
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32);
 
@@ -1835,7 +1851,8 @@ pub trait PixelTarget {
 
     /// **ADR-465**：把源图的一条扫描线写到目标的 `y` 行。
     ///
-    /// `src_x0` 是源图里起始列；写入 `[x0, x1)` 范围。
+    /// 从源图第 `src_y` 行第 0 列起，写入 `[x0, x1)` 范围。
+    /// 左裁时，调用方须将源视图同步右移。
     ///
     /// ## 为什么带**默认实现**
     ///
@@ -1844,45 +1861,53 @@ pub trait PixelTarget {
     /// 回退的形状（改共用路径）。
     ///
     /// 默认不做任何事，与今天 `execute()` 对 `Blit` 的「计数并跳过」语义一致。
-    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &Image<'_>, src_x0: u16) {
-        let _ = (y, x0, x1, src, src_x0);
+    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &Image<'_>, src_y: u16) {
+        let _ = (y, x0, x1, src, src_y);
     }
 }
 
-/// **ADR-634：一个会**数写入字节**的 `PixelTarget` 包装。**
+/// ADR-634：分别统计请求像素和裁剪后可写像素的 `PixelTarget` 包装。
 ///
 /// **为什么要它**：G11 第三条是「空闲时每秒写入 ≤ 64 B」。
 /// 而 `MemoryTarget` **不数写入** —— 它只写像素，不知道写了多少。
 ///
-/// **为什么包装而不是改 `MemoryTarget`**：那会把一个计数器强加给所有调用方，
-/// 而它们中大多数不需要。包装是零侵入的。
+/// 绘制方法无回执，无法获知后端是否支持每项操作、实际写入或上屏了多少字节。
+/// 每次绘制独立计数，重复覆盖同一像素会重复累加。
 pub struct CountingTarget<'a, T: PixelTarget> {
     inner: &'a mut T,
-    /// 累计写入的**字节**数。
-    ///
-    /// 每个像素 4 字节（XRGB8888）—— 与 `FrameBudget.present_bytes` 同一口径。
-    bytes: u64,
-    /// 累计写入的**像素**数。
+    requested: u64,
     px: u64,
 }
 
 impl<'a, T: PixelTarget> CountingTarget<'a, T> {
     /// 包一个目标。计数器从 0 开始。
     pub fn new(inner: &'a mut T) -> Self {
-        CountingTarget { inner, bytes: 0, px: 0 }
+        CountingTarget { inner, requested: 0, px: 0 }
     }
-    /// 到目前为止写了多少**字节**。
+    /// 到达此包装层的原始像素请求总数，包含越界请求和全透明混合。
+    pub const fn requested_pixels(&self) -> u64 {
+        self.requested
+    }
+    /// 按每像素 4 字节折算的可写量。实际提交字节数须由后端单独提供。
     pub const fn bytes(&self) -> u64 {
-        self.bytes
+        self.px.saturating_mul(4)
     }
-    /// 到目前为止写了多少**像素**。
+    /// 裁剪后可写的像素数，扣除全透明混合与读不到的源图区域。
     pub const fn pixels(&self) -> u64 {
         self.px
     }
     /// 把计数器清零（不动像素）。
     pub fn reset(&mut self) {
-        self.bytes = 0;
+        self.requested = 0;
         self.px = 0;
+    }
+
+    fn record(&mut self, y: u16, x0: u16, x1: u16, available: u16) {
+        self.requested = self.requested.saturating_add(u64::from(x1.saturating_sub(x0)));
+        let end = x1.min(x0.saturating_add(available));
+        if let Some((a, b)) = self.inner.writable_span(y, x0, end) {
+            self.px = self.px.saturating_add(u64::from(b - a));
+        }
     }
 }
 
@@ -1891,18 +1916,28 @@ impl<T: PixelTarget> PixelTarget for CountingTarget<'_, T> {
         self.inner.size()
     }
 
+    fn writable_span(&self, y: u16, x0: u16, x1: u16) -> Option<(u16, u16)> {
+        self.inner.writable_span(y, x0, x1)
+    }
+
     fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
         self.inner.read_pixel(x, y)
     }
 
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
-        // **只数真正写的那些像素** —— `x1 <= x0` 时一个都没写。
-        if x1 > x0 {
-            let n = (x1 - x0) as u64;
-            self.px = self.px.saturating_add(n);
-            self.bytes = self.bytes.saturating_add(n * 4);
-        }
+        self.record(y, x0, x1, u16::MAX);
         self.inner.fill_span(y, x0, x1, rgba);
+    }
+
+    fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
+        self.record(y, x0, x1, if argb >> 24 == 0 { 0 } else { u16::MAX });
+        self.inner.blend_span(y, x0, x1, argb);
+    }
+
+    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &Image<'_>, src_y: u16) {
+        let available = src.row(src_y).map_or(0, |row| row.len() as u16);
+        self.record(y, x0, x1, available);
+        self.inner.blit_span(y, x0, x1, src, src_y);
     }
 }
 #[cfg(test)]
@@ -3191,11 +3226,11 @@ mod tests {
     }
 
 
-    /// **ADR-634：`CountingTarget` 必须只数真写的那些像素。**
+    /// 不提供回执，用于验证默认尺寸裁剪，不模拟真实后端。
     struct NullTarget;
     impl PixelTarget for NullTarget {
         fn size(&self) -> (Px, Px) {
-            (Px(10), Px(10))
+            (Px(20), Px(20))
         }
         fn fill_span(&mut self, _y: u16, _x0: u16, _x1: u16, _rgba: u32) {}
     }
@@ -3211,8 +3246,36 @@ mod tests {
         assert_eq!(ct.pixels(), 5);
         ct.fill_span(2, 9, 3, 0);
         assert_eq!(ct.pixels(), 5);
+        assert_eq!(ct.requested_pixels(), 5);
+        ct.fill_span(20, 0, 4, 1);
+        ct.blend_span(1, 1, 2, 0);
+        ct.blend_span(1, 18, 26, 0x80ff_0080);
+        assert_eq!(ct.requested_pixels(), 18);
+        assert_eq!((ct.pixels(), ct.bytes()), (7, 28));
         ct.reset();
-        assert_eq!(ct.bytes(), 0);
+        assert_eq!((ct.requested_pixels(), ct.pixels(), ct.bytes()), (0, 0, 0));
+    }
+
+    #[test]
+    fn round_rect_stats_exclude_clipped_rows_and_columns() {
+        let mut inner = NullTarget;
+        let mut ct = CountingTarget::new(&mut inner);
+        let area = Rect { origin: Point { x: Px(18), y: Px(19) }, ..rect(5, 3) };
+        let written = fill_round_rect(&mut ct, area, Px::ZERO, 1);
+        assert_eq!(written, 2);
+        assert_eq!((ct.requested_pixels(), ct.pixels()), (15, written));
+    }
+
+    #[test]
+    fn image_rows_do_not_cross_stride_or_buffer_boundaries() {
+        let img = Image { width: 2, height: 3, stride: 3, pixels: &[1, 2, 0, 3] };
+        assert_eq!(img.row(0), Some(&[1, 2][..]));
+        assert_eq!(img.row(1), Some(&[3][..]));
+        assert_eq!(img.row(2), None);
+        assert_eq!(img.pixel(2, 0), None);
+        assert_eq!(img.pixel(1, 1), None);
+        assert_eq!(Image { stride: 1, ..img }.pixel(0, 1), None);
+        assert_eq!(Image { stride: usize::MAX, ..img }.row(2), None);
     }
 
     /// **ADR-634：G11 第三条 —— 空闲时每秒写入 ≤ 64 B。**

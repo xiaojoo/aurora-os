@@ -605,6 +605,8 @@ fn virtio_block_err(e: virtio::VirtioError) -> BlockError {
         // 设备/能力/认证这一族 = "这台设备不能用"，与"这条命令超时"分开。
         V::NoDevice
         | V::NoCommonCap
+        | V::BadCapability(_)
+        | V::MissingFeatures(_)
         | V::BadBar(_)
         | V::StructBeyondBar { .. }
         | V::Ctx(_)
@@ -618,7 +620,7 @@ fn virtio_block_err(e: virtio::VirtioError) -> BlockError {
         V::AsyncBusy => BlockError::NotSettled,
         V::BadLen(_) => BlockError::Refused,
         // 块路径上收到网卡的解析错，说明调用方向错了——不当"超时"也不当"没设备"。
-        V::NotV4 { .. } => BlockError::DeviceError,
+        V::NotV4 { .. } | V::BadCompletion { .. } => BlockError::DeviceError,
     }
 }
 

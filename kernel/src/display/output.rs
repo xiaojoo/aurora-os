@@ -1,128 +1,203 @@
-//! ADR-908：统一显示输出抽象（Framebuffer / VirtIO-GPU 2D）。
-//!
-//! `Frame::present()` 与 `SYS_DISPLAY_PRESENT(95)` 都经这里决定上屏后端：
-//! - `virtio-gpu` 特性编入且设备初始化成功 ⇒ `VirtioGpu`（经 `DriverCtx` DMA + 控制队列）；
-//! - 否则 ⇒ `Framebuffer`（沿用既有 PAT5=WC MMIO 路径）。
-//!
-//! 分辨率查询也在这里统一：GPU 就绪时取设备自报模式，否则取 `Frame::geom()`。
-//! `stage_mouse()` 与桌面循环用它同步鼠标准界，不再直接读 Limine 帧缓冲。
+//! One boot-selected scanout for the live desktop and DISPLAY_PRESENT.
+//! The existing SCAN slot only protects ownership. No DMA allocation, device
+//! polling, or fw_cfg access runs with the slot (or a surface lock) held.
+
 #![forbid(unsafe_code)]
 
-use crate::display::frame::Frame;
+#[cfg(feature = "virtio-gpu")]
+use super::frame::{Frame, FrameError};
+use super::ramfb::ScanBuffer;
+use crate::sync::{IrqSpinLock, RANK_VMM};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputKind {
-    Framebuffer,
-    VirtioGpu,
+#[cfg(feature = "virtio-gpu")]
+use crate::driver::virtio_gpu::{Error, Key, Rect, Scanout};
+#[cfg(feature = "virtio-gpu")]
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+enum DisplayOutput {
+    Cold,
+    Framebuffer(Option<ScanBuffer>),
+    #[cfg(feature = "virtio-gpu")]
+    VirtioGpu(Scanout, Key),
+    #[cfg(feature = "virtio-gpu")]
+    InUse,
 }
 
-/// 当前上屏后端。`virtio-gpu` 未编入时恒为 `Framebuffer`。
-pub fn active_kind() -> OutputKind {
-    #[cfg(feature = "virtio-gpu")]
+static SCAN: IrqSpinLock<DisplayOutput> = IrqSpinLock::new(RANK_VMM, DisplayOutput::Cold);
+
+/// The normal startup path calls this before enabling input. The legacy
+/// framebuffer-only variants can still initialize the fallback lazily.
+pub(super) fn firmware_scan() -> Option<ScanBuffer> {
     {
-        if crate::driver::virtio_gpu::init().is_ok() {
-            return OutputKind::VirtioGpu;
+        let mut guard = SCAN.lock();
+        match guard.get() {
+            DisplayOutput::Framebuffer(buf) => return *buf,
+            DisplayOutput::Cold => *guard.get() = DisplayOutput::Framebuffer(None),
+            #[cfg(feature = "virtio-gpu")]
+            _ => return None,
         }
     }
-    OutputKind::Framebuffer
+    let info = crate::limine::framebuffer()?;
+    match super::ramfb::register(info.width as u32, info.height as u32) {
+        Ok(buf) => {
+            super::ramfb::note_registered((buf.pages * crate::mm::PAGE) as u64);
+            crate::log_info!(
+                "frame: ramfb 注册 pa={:#x} {}x{} stride={} 页={}（QEMU 从这块扫描）",
+                buf.pa, buf.width, buf.height, buf.stride, buf.pages
+            );
+            *SCAN.lock().get() = DisplayOutput::Framebuffer(Some(buf));
+            Some(buf)
+        }
+        Err(e) => {
+            crate::log_info!("frame: ramfb 不可用（{:?}）⇒ 继续用 Limine 的帧缓冲", e);
+            None
+        }
+    }
 }
 
-/// 是否走 GPU 输出（供 `Frame::present` / `submit::present_rects` 快速判断）。
-pub fn use_gpu() -> bool {
-    active_kind() == OutputKind::VirtioGpu
-}
+#[cfg(feature = "virtio-gpu")]
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// 当前有效显示几何 `(宽, 高, pitch)`。
-pub fn geometry() -> Option<(u32, u32, u32)> {
+pub(crate) fn is_gpu() -> bool {
     #[cfg(feature = "virtio-gpu")]
-    {
-        if let Ok(info) = crate::driver::virtio_gpu::init() {
-            if info.screen_w != 0 && info.screen_h != 0 {
-                return Some((info.screen_w, info.screen_h, info.screen_w.saturating_mul(4)));
+    return ACTIVE.load(Ordering::Acquire);
+    #[cfg(not(feature = "virtio-gpu"))]
+    false
+}
+
+#[cfg(feature = "virtio-gpu")]
+pub(super) const GPU_MODE: (u32, u32) = (1280, 800);
+
+#[cfg(feature = "virtio-gpu")]
+fn open() -> Result<DisplayOutput, Error> {
+    use super::buffer::{BufferLayout, PixelFormat};
+    let count = crate::pci::info().ok_or(Error::NoScanout)?.n;
+    let dev = (0..count).filter_map(crate::pci::dev)
+        .find(|dev| dev.class() == 3 && dev.cfg32(0) == 0x1050_1af4)
+        .ok_or(Error::NoScanout)?;
+    let (w, h) = GPU_MODE;
+    let layout = BufferLayout::new(w, h, w * 4, PixelFormat::B8G8R8X8Unorm)
+        .map_err(|_| Error::Geometry)?;
+    let mut gpu = Scanout::open(&dev)?;
+    // Explicitly initialize every visible byte before SET_SCANOUT. A first
+    // userspace PRESENT may be a single pixel on a previously unused screen.
+    let start = (|| -> Result<Key, Error> {
+        let key = gpu.create(layout)?;
+        gpu.copy_rect(key, Rect::new(0, 0, w, h), super::frame::back_buffer())?;
+        Ok(key)
+    })();
+    match start {
+        Ok(key) => Ok(DisplayOutput::VirtioGpu(gpu, key)),
+        Err(error) => {
+            gpu.shutdown()?;
+            Err(error)
+        }
+    }
+}
+
+/// Called once on the bootstrap CPU, after PCI and before PS/2 or userspace.
+#[cfg(feature = "virtio-gpu")]
+pub(crate) fn start() {
+    if !matches!(SCAN.lock().get(), DisplayOutput::Cold) {
+        return;
+    }
+    match open() {
+        Ok(output) => {
+            *SCAN.lock().get() = output;
+            ACTIVE.store(true, Ordering::Release);
+            crate::log_info!("display-output: virtio-gpu ready {}x{}", GPU_MODE.0, GPU_MODE.1);
+        }
+        Err(e) => {
+            crate::log_warn!("display-output: GPU unavailable {:?}, trying framebuffer", e);
+            match Frame::init() {
+                Ok(frame) => {
+                    let (w, h, _) = frame.geom();
+                    crate::log_info!("display-output: framebuffer ready {}x{}", w, h);
+                }
+                Err(e) => crate::log_warn!("display-output: serial only {:?}", e),
             }
         }
     }
-    Frame::init().ok().map(|f| {
-        let (w, h, pitch) = f.geom();
-        (w as u32, h as u32, pitch as u32)
+}
+
+#[cfg(feature = "virtio-gpu")]
+fn with_gpu<T>(f: impl FnOnce(&mut Scanout, &mut Key) -> Result<T, Error>) -> Result<T, FrameError> {
+    // Move the sole owner out for the duration of the command. An overlapping
+    // request fails immediately instead of resetting or spinning on the queue.
+    let mut slot = {
+        let mut guard = SCAN.lock();
+        if !matches!(guard.get(), DisplayOutput::VirtioGpu(..)) {
+            return Err(FrameError::Unavailable);
+        }
+        core::mem::replace(guard.get(), DisplayOutput::InUse)
+    };
+    let result = match &mut slot {
+        DisplayOutput::VirtioGpu(gpu, key) => f(gpu, key).map_err(|e| {
+            crate::log_warn!("display-output: GPU command failed {:?}", e);
+            FrameError::Unavailable
+        }),
+        _ => Err(FrameError::Unavailable),
+    };
+    *SCAN.lock().get() = slot;
+    result
+}
+
+#[cfg(feature = "virtio-gpu")]
+pub(super) fn present(pixels: &[AtomicU32], damage: &super::damage::Damage) -> Result<(), FrameError> {
+    with_gpu(|gpu, key| {
+        for r in damage.rects() {
+            gpu.copy_rect(*key, Rect::new(r.x, r.y, r.width, r.height), pixels)?;
+        }
+        Ok(())
     })
 }
 
-/// 通过 GPU 上屏一块矩形；`f(x, y)` 返回 `0xAARRGGBB`（BGRA 内存序）。
-///
-/// 未编入 `virtio-gpu` 或设备未就绪/命令失败时返回 `Err(())`，调用方回退软件路径。
-pub fn gpu_present_rect<F: Fn(u32, u32) -> u32>(x: u32, y: u32, w: u32, h: u32, f: F) -> Result<(), ()> {
-    #[cfg(feature = "virtio-gpu")]
-    {
-        use crate::driver::virtio_gpu;
-        virtio_gpu::init().map_err(|_| ())?;
-        virtio_gpu::gpu_res::ensure_primary().map_err(|_| ())?;
-        let r = virtio_gpu::gpu_proto::Rect::new(x, y, w, h);
-        virtio_gpu::gpu_res::present_rect_with(r, f).map(|_| ()).map_err(|_| ())
-    }
-    #[cfg(not(feature = "virtio-gpu"))]
-    {
-        let _ = (x, y, w, h, f);
-        Err(())
-    }
+#[cfg(feature = "virtio-gpu")]
+pub(super) fn read_pixel(x: u32, y: u32) -> Result<u32, FrameError> {
+    with_gpu(|gpu, key| gpu.read_pixel(*key, x, y))
 }
 
-/// 硬件光标是否已激活（cursorq 资源建立成功）。
-pub fn hardware_cursor_active() -> bool {
-    #[cfg(feature = "virtio-gpu")]
-    {
-        return crate::driver::virtio_gpu::cursor::stats().is_some();
-    }
-    #[cfg(not(feature = "virtio-gpu"))]
-    {
-        false
-    }
+/// A fresh Frame would share BACK. Refuse synchronous writers while the
+/// desktop owns the pair, including after a fatal error on either queue.
+#[cfg(feature = "gpu-async")]
+pub(super) fn accepts_sync() -> bool {
+    matches!(SCAN.lock().get(), DisplayOutput::VirtioGpu(gpu, key) if gpu.accepts_sync(*key))
 }
 
-/// 更新硬件光标位置；首次调用建立 64×64 ARGB 资源并 `UPDATE_CURSOR`，之后 `MOVE_CURSOR`。
-/// 返回 `true` 表示设备硬件光标已接管，调用方应跳过软件指针绘制/擦除。
-pub fn cursor_update(x: u32, y: u32) -> bool {
-    #[cfg(feature = "virtio-gpu")]
-    {
-        use crate::driver::virtio_gpu;
-        if virtio_gpu::init().is_err() {
-            return false;
+#[cfg(feature = "gpu-async")]
+pub(super) fn enable_flips() -> Result<bool, FrameError> {
+    with_gpu(|gpu, key| gpu.enable_flips(*key))
+}
+
+#[cfg(feature = "gpu-async")]
+pub(super) fn submit_flip(damage: &super::damage::Damage) -> Result<(), FrameError> {
+    const _: () = assert!(super::damage::CAPACITY <= crate::driver::virtio_gpu::BATCH_RECTS);
+    with_gpu(|gpu, key| {
+        let rects = damage.rects().iter().map(|r| Rect::new(r.x, r.y, r.width, r.height));
+        gpu.submit_flip(*key, super::frame::back_buffer(), rects)
+    })
+}
+
+#[cfg(feature = "gpu-async")]
+pub(super) fn poll_flip() -> Result<bool, FrameError> {
+    with_gpu(|gpu, key| {
+        let Some(front) = gpu.poll_flip()? else {
+            return Ok(false);
+        };
+        *key = front;
+        Ok(true)
+    })
+}
+
+#[cfg(all(feature = "virtio-gpu", feature = "desktop-ui"))]
+pub(crate) fn cursor(x: u16, y: u16, pixels: Option<&[u32]>) -> Result<(), FrameError> {
+    with_gpu(|gpu, _| {
+        if let Err(err) = gpu.cursor(x.into(), y.into(), pixels) {
+            if let Err(hide) = gpu.hide_cursor() {
+                crate::log_warn!("display-output: cursor hide failed {:?}", hide);
+            }
+            return Err(err);
         }
-        if virtio_gpu::cursor::stats().is_some() {
-            virtio_gpu::cursor::move_cursor(x, y).is_ok()
-        } else {
-            virtio_gpu::cursor::ensure_cursor(x, y).is_ok()
-        }
-    }
-    #[cfg(not(feature = "virtio-gpu"))]
-    {
-        let _ = (x, y);
-        false
-    }
-}
-
-/// 隐藏硬件光标（切回软件指针或退出桌面时用）。
-pub fn cursor_hide() -> bool {
-    #[cfg(feature = "virtio-gpu")]
-    {
-        use crate::driver::virtio_gpu;
-        if virtio_gpu::init().is_err() {
-            return false;
-        }
-        virtio_gpu::cursor::hide_cursor().is_ok()
-    }
-    #[cfg(not(feature = "virtio-gpu"))]
-    {
-        false
-    }
-}
-
-/// 分辨率同步：把当前有效显示几何写进鼠标驱动边界（`stage_mouse` 与桌面循环共用）。
-pub fn sync_mouse_bounds() -> Option<(u32, u32)> {
-    let (w, h, _) = geometry()?;
-    #[cfg(feature = "ps2-mouse")]
-    {
-        crate::mouse::set_bounds(w, h);
-    }
-    Some((w, h))
+        Ok(())
+    })
 }

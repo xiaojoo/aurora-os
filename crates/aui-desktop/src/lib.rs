@@ -20,12 +20,28 @@ use crate::paint::text_w;
 
 mod apps;
 mod editor_menu;
+mod editor_save;
+pub use editor_save::{EditorSave, EditorSaveError};
+mod files_navigation;
+pub use files_navigation::{FileNode, FileNodeAction, FileNodeId};
+#[cfg(test)]
+mod tests_files_access;
+#[cfg(test)]
+mod tests_files_navigation;
 mod paint;
+pub use paint::taskbar::{GlassStats, TaskbarCache};
+pub mod settings_access;
 mod settings_actions;
 mod settings_dropdown;
 mod settings_input;
 mod settings_layout;
 mod settings_search;
+#[cfg(test)]
+mod tests_settings_access;
+#[cfg(test)]
+mod tests_editor_ime;
+#[cfg(test)]
+mod tests_editor_save;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -571,7 +587,7 @@ impl Update {
 // 裁剪绘制目标
 // ---------------------------------------------------------------------------
 
-/// 把任意 [`PixelTarget`] 包一层矩形裁剪：`fill_span` / `blend_span` 只把落在裁剪框内的线段转发给内层。
+/// 限制 [`PixelTarget`] 的绘制和读回范围，保留内层坐标系。
 pub struct ClipTarget<'a, T: PixelTarget> {
     inner: &'a mut T,
     clip: Rect,
@@ -582,6 +598,16 @@ impl<'a, T: PixelTarget> ClipTarget<'a, T> {
     pub fn new(inner: &'a mut T, clip: Rect) -> Self {
         ClipTarget { inner, clip }
     }
+
+    fn clipped(&self, y: u16, x0: u16, x1: u16) -> Option<(u16, u16)> {
+        let p = self.clip.origin;
+        if y < p.y.0 || y >= p.y.add(self.clip.h).0 {
+            return None;
+        }
+        let a = x0.max(p.x.0);
+        let b = x1.min(p.x.add(self.clip.w).0);
+        (a < b).then_some((a, b))
+    }
 }
 
 impl<T: PixelTarget> PixelTarget for ClipTarget<'_, T> {
@@ -589,44 +615,40 @@ impl<T: PixelTarget> PixelTarget for ClipTarget<'_, T> {
         self.inner.size()
     }
 
+    fn writable_span(&self, y: u16, x0: u16, x1: u16) -> Option<(u16, u16)> {
+        let (a, b) = self.clipped(y, x0, x1)?;
+        self.inner.writable_span(y, a, b)
+    }
+
     fn read_pixel(&self, x: u16, y: u16) -> Option<u32> {
-        let cy0 = self.clip.origin.y.0;
-        let cy1 = cy0.saturating_add(self.clip.h.0);
-        let cx0 = self.clip.origin.x.0;
-        let cx1 = cx0.saturating_add(self.clip.w.0);
-        if x < cx0 || x >= cx1 || y < cy0 || y >= cy1 {
-            return None;
-        }
+        self.clipped(y, x, x.saturating_add(1))?;
         self.inner.read_pixel(x, y)
     }
 
     fn fill_span(&mut self, y: u16, x0: u16, x1: u16, rgba: u32) {
-        let cy0 = self.clip.origin.y.0;
-        let cy1 = cy0.saturating_add(self.clip.h.0);
-        if y < cy0 || y >= cy1 {
-            return;
-        }
-        let cx0 = self.clip.origin.x.0;
-        let cx1 = cx0.saturating_add(self.clip.w.0);
-        let a = x0.max(cx0);
-        let b = x1.min(cx1);
-        if a < b {
+        if let Some((a, b)) = self.clipped(y, x0, x1) {
             self.inner.fill_span(y, a, b, rgba);
         }
     }
 
     fn blend_span(&mut self, y: u16, x0: u16, x1: u16, argb: u32) {
-        let cy0 = self.clip.origin.y.0;
-        let cy1 = cy0.saturating_add(self.clip.h.0);
-        if y < cy0 || y >= cy1 {
-            return;
-        }
-        let cx0 = self.clip.origin.x.0;
-        let cx1 = cx0.saturating_add(self.clip.w.0);
-        let a = x0.max(cx0);
-        let b = x1.min(cx1);
-        if a < b {
+        if let Some((a, b)) = self.clipped(y, x0, x1) {
             self.inner.blend_span(y, a, b, argb);
+        }
+    }
+
+    fn blit_span(&mut self, y: u16, x0: u16, x1: u16, src: &aui_core::Image<'_>, src_y: u16) {
+        let Some((a, b)) = self.clipped(y, x0, x1) else {
+            return;
+        };
+        // 只借用指定源行。左裁多少列，源起点就前进多少列，不能跨到下一行。
+        let Some(pixels) = src.row(src_y).and_then(|row| row.get(usize::from(a - x0)..)) else {
+            return;
+        };
+        let width = (b - a).min(pixels.len() as u16);
+        if width != 0 {
+            let row = aui_core::Image { width, height: 1, stride: usize::from(width), pixels };
+            self.inner.blit_span(y, a, a + width, &row, 0);
         }
     }
 }
@@ -1311,7 +1333,7 @@ pub const DOUBLE_CLICK_SLOP: u16 = 6;
 
 /// 鼠标指针形状（ADR-822）：普通箭头、手形、四向拉伸箭头。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CursorShape {
+pub enum CursorKind {
     Arrow,
     Hand,
     ResizeH,
@@ -1319,6 +1341,8 @@ pub(crate) enum CursorShape {
     ResizeNwse,
     ResizeNesw,
 }
+
+use CursorKind as CursorShape;
 
 fn cursor_shape_for_edges(edges: u8) -> CursorShape {
     let l = edges & RESIZE_LEFT != 0;
@@ -1599,6 +1623,8 @@ pub struct Desktop {
     pub(crate) wins: [Win; APP_COUNT],
     /// 正在拖动的窗口（-1 = 未拖动）。
     pub(crate) drag: i8,
+    /// 自上次 tick 以来，标题栏拖动实际改变了窗口坐标。
+    window_moved: bool,
     /// 拖动时鼠标相对窗口左上角的偏移。
     pub(crate) drag_dx: i16,
     pub(crate) drag_dy: i16,
@@ -1618,6 +1644,8 @@ pub struct Desktop {
     pub(crate) ctx_anim: Option<Anim>,
     /// 当前指针位置。
     pub(crate) ptr: (u16, u16),
+    /// 由独立光标平面显示指针时，桌面不再绘制或标脏指针自身。
+    hardware_cursor: bool,
     /// 本帧绘制时指针是否落在可点击控件（按钮/开关/下拉/分段/侧栏项等）上。
     /// 增量渲染每帧先清空，由控件绘制函数命中指针时置真。
     hover_clickable: Cell<bool>,
@@ -1673,6 +1701,8 @@ pub struct Desktop {
     pub(crate) files_zoom_drag: bool,
     /// 编辑器状态（aui-editor 内核，ADR-814）。
     pub(crate) editor: EditorState,
+    /// 只有正文、内联查找或替换框持有的临时预编辑串。
+    ed_ime: aui_ime::Ime,
     /// 当前文档元数据（标签名 / 只读 / 来源目录）。
     pub(crate) ed_file: EditorFileInfo,
     /// 当前文档语言（语法高亮）。
@@ -1746,6 +1776,10 @@ pub struct Desktop {
     pub(crate) ed_cli_scroll: u16,
     /// 待内核读取的真实文件请求（文件管理器双击文件后挂起）。
     editor_open_req: Option<OpenFileRequest>,
+    /// 从真实快照得知 /w 可写。文件管理器切换目录不改变编辑器的卷。
+    editor_can_save: bool,
+    ed_on_w: bool,
+    editor_save_req: Option<aui_editor::SaveTicket>,
     /// 当前编辑器打开的文件请求（分页重读时复用）。
     ed_req: OpenFileRequest,
     /// 待内核读取的大文件下一页请求。
@@ -1768,6 +1802,8 @@ pub struct Desktop {
     pub(crate) settings_overview: OverviewState,
     /// 设置应用全部主页面 / 二级页面状态。
     pub(crate) settings_ui: SettingsUi,
+    /// 输入框或浮层临时接管按键时保留该窗口的焦点锚点。
+    access_focus: Option<settings_access::AccessId>,
     /// 设置修订号：任何点击/滑块拖动造成设置状态变化后自增。
     /// 内核桌面循环据此判断是否需要把快照同步进 `kernel::sysctl`。
     pub(crate) settings_rev: u32,
@@ -1802,6 +1838,7 @@ pub(crate) const ED_TABS_H: u16 = 38;
 pub(crate) const ED_TAB_H: u16 = 28;
 /// 内容岛距框架左右边距（openidea 6px island gap）。
 pub(crate) const ED_FRAME_PAD: u16 = 6;
+const PINYIN_FULL: &str = "拼音输入已达上限";
 /// 编辑器正文顶部内边距（像素）。
 pub(crate) const ED_PAD_Y: u16 = 8;
 /// 编辑器正文字符行高（像素；openidea code 行高 22 附近）。
@@ -2160,6 +2197,7 @@ impl Desktop {
             stack_len: 2,
             wins,
             drag: -1,
+            window_moved: false,
             drag_dx: 0,
             drag_dy: 0,
             resize: -1,
@@ -2173,6 +2211,7 @@ impl Desktop {
             control_anim: None,
             ctx_anim: None,
             ptr: (w / 2, h / 2),
+            hardware_cursor: false,
             hover_clickable: Cell::new(false),
             #[cfg(feature = "qalc")]
             calc: aui_qalc::Qalc::new(),
@@ -2206,6 +2245,7 @@ impl Desktop {
             monitor_action: None,
             files_zoom_drag: false,
             editor: EditorState::EMPTY,
+            ed_ime: aui_ime::Ime::new(),
             ed_file: EditorFileInfo::DEMO,
             ed_lang: aui_editor::Lang::Plain,
             ed_show_lines: true,
@@ -2253,6 +2293,9 @@ impl Desktop {
             ed_maven_scroll: 0,
             ed_cli_scroll: 0,
             editor_open_req: None,
+            editor_can_save: false,
+            ed_on_w: false,
+            editor_save_req: None,
             ed_req: OpenFileRequest::EMPTY,
             editor_page_req: None,
             editor_drag: false,
@@ -2261,6 +2304,7 @@ impl Desktop {
             settings_tab: 0,
             settings_overview: OverviewState::new(),
             settings_ui: SettingsUi::new(),
+            access_focus: None,
             settings_rev: 0,
             system_info: SystemInfo::design_default(),
             storage_info: StorageInfo::design_default(),
@@ -3879,13 +3923,26 @@ impl Desktop {
         self.files.row_height()
     }
 
+    /// 绘制和命中共用右侧 14px 热区。滑块收窄时热区不变。
+    fn files_scroll_rail(&self) -> Rect {
+        let c = self.files_card_rect();
+        let top = self.files_row_rect(0).origin.y.0;
+        let bottom = self.files_footer_rect().origin.y.0.saturating_sub(2);
+        rect(c.origin.x.0 + c.w.0.saturating_sub(14), top, 14, bottom.saturating_sub(top))
+    }
+
     /// 当前列表区最多能完整显示多少行。
     pub(crate) fn files_max_rows(&self) -> usize {
-        let c = self.files_card_rect();
-        let list_top = self.files_colhdr_rect().origin.y.0 + 44;
-        let bottom = c.origin.y.0 + c.h.0.saturating_sub(28);
-        let avail = bottom.saturating_sub(list_top);
-        (avail / self.files_row_height().max(1)) as usize
+        (self.files_scroll_rail().h.0 / self.files_row_height().max(1)) as usize
+    }
+
+    fn files_scroll_at(&self, x: u16, y: u16) -> Option<Rect> {
+        let rail = self.files_scroll_rail();
+        if !rect_contains(rail, x, y) {
+            return None;
+        }
+        let rows = self.files_max_rows();
+        (rows > 0 && self.files.visible_len() > rows).then_some(rail)
     }
 
     /// 屏幕第 `i` 行的矩形（左上角对齐列头下方，行高随缩放变化）。
@@ -6245,6 +6302,7 @@ impl Desktop {
 
     /// 顶栏放大镜：打开居中搜索弹窗；若编辑器有单行选区则预填为查询串。
     pub(crate) fn open_editor_search(&mut self) {
+        self.cancel_editor_ime();
         self.ed_search_open = true;
         self.ed_search_tab = ED_SEARCH_TAB_ALL;
         self.ed_search_qbuf = [0u8; ED_SEARCH_QUERY_CAP];
@@ -6343,7 +6401,7 @@ impl Desktop {
                 .files
                 .activate_tree_file(hit.slot, hit.entry_idx as usize)
             {
-                let mut u = self.open_target(target);
+                let mut u = self.open_target(target, hit.slot);
                 u.push(self.win_dirty_rect(App::Editor));
                 return u;
             }
@@ -6667,26 +6725,7 @@ impl Desktop {
         if px >= clip_right {
             return Some(le);
         }
-        let space_w = text_w(" ", 1).max(1) as u32;
-        let rel = px.saturating_sub(text_x) as u32;
-        let mut acc = 0u32;
-        let mut col = 0usize;
-        for (bi, ch) in line.char_indices() {
-            let w = if ch == '\t' {
-                let stop = (col / 4 + 1) * 4;
-                ((stop - col) as u32) * space_w
-            } else {
-                let mut cb = [0u8; 4];
-                let cs = ch.encode_utf8(&mut cb);
-                text_w(cs, 1) as u32
-            };
-            if rel < acc + w / 2 {
-                return Some(ls.saturating_add(bi));
-            }
-            acc = acc.saturating_add(w);
-            col = if ch == '\t' { (col / 4 + 1) * 4 } else { col + 1 };
-        }
-        Some(le)
+        Some(ls + paint::ed_hit_offset(line, px - text_x))
     }
 
     /// 预览区双击选词：限定在当前行内，按「词 / 空白 / 标点」三类扩展。
@@ -6701,39 +6740,21 @@ impl Desktop {
         if ls >= le {
             return aui_editor::Selection::caret(ls as u16);
         }
-        let mut at = p.min(le);
-        if at >= le {
-            at = le.saturating_sub(1);
-            while at > ls && !text.is_char_boundary(at) {
-                at -= 1;
+        let mut start = ls;
+        let mut end = ls;
+        let mut prev = None;
+        for cluster in aui_editor::graphemes(&text[ls..le]) {
+            let cat = cluster.chars().next().map(editor_todo_char_cat);
+            if prev != cat {
+                if p < end {
+                    break;
+                }
+                start = end;
+                prev = cat;
             }
+            end += cluster.len();
         }
-        let Some(c0) = text[at..le].chars().next() else {
-            return aui_editor::Selection::caret(at as u16);
-        };
-        let cat = editor_todo_char_cat(c0);
-        let mut start = at;
-        while start > ls {
-            let Some(prev) = text[ls..start].chars().next_back() else {
-                break;
-            };
-            if editor_todo_char_cat(prev) != cat {
-                break;
-            }
-            start -= prev.len_utf8();
-        }
-        let mut end = at;
-        for ch in text[at..le].chars() {
-            if editor_todo_char_cat(ch) != cat {
-                break;
-            }
-            end += ch.len_utf8();
-        }
-        if end <= start {
-            aui_editor::Selection::caret(at as u16)
-        } else {
-            aui_editor::Selection::range(start as u16, end as u16)
-        }
+        aui_editor::Selection::range(start as u16, end as u16)
     }
 
     /// 预览区全选当前可见的源码窗口（从首行行首到最后一行行尾）。
@@ -6753,33 +6774,19 @@ impl Desktop {
         changed
     }
 
-    /// 复制预览选区到共享剪贴板（固定容量 `CLIP_CAP`，按字符边界截断）。
+    /// 返回是否处理了复制请求。容量不足也要重绘提示，且保留原剪贴板。
     pub(crate) fn editor_todo_preview_copy(&mut self) -> bool {
         let Some((a, b)) = self.editor_todo_preview_sel_range() else {
             return false;
         };
-        let mut tmp = [0u8; aui_editor::CLIP_CAP];
-        let n = {
-            let s = &self.editor.text()[a..b];
-            let mut n = s.len().min(tmp.len());
-            while n > 0 && !s.is_char_boundary(n) {
-                n -= 1;
-            }
-            tmp[..n].copy_from_slice(&s.as_bytes()[..n]);
-            n
-        };
-        if n == 0 {
-            return false;
-        }
-        self.editor.clip.clear();
-        let ok = self
-            .editor
-            .clip
-            .push_str(core::str::from_utf8(&tmp[..n]).unwrap_or(""));
-        if ok {
+        let mut clip = aui_editor::Clip::new();
+        if clip.try_set(&self.editor.text()[a..b]) {
+            self.editor.clip = clip;
             self.editor.notice = Some("已复制预览文本");
+        } else {
+            self.editor.notice = Some("剪贴板容量不足");
         }
-        ok
+        true
     }
 
     /// 清空预览选区并退出拖选状态。
@@ -7792,6 +7799,7 @@ impl Desktop {
 
     /// 把键盘焦点交给编辑器内嵌 CLI（必要时重新展开底部面板；TODO 占据时切换回 Terminal）。
     fn focus_editor_cli(&mut self) -> Update {
+        self.cancel_editor_ime();
         self.ed_cli_hidden = false;
         self.ed_bottom_tab = ED_BOTTOM_TERMINAL;
         self.ed_todo_focus = false;
@@ -8079,27 +8087,7 @@ impl Desktop {
         let text_x = self.editor_text_x();
         let (ls, le) = self.editor.line_bounds(line_idx);
         let line = &self.editor.text()[ls..le];
-        let space_w = text_w(" ", 1).max(1) as u32;
-        let rel = x.saturating_sub(text_x) as u32;
-        let mut acc = 0u32;
-        let mut col = 0usize;
-        for (bi, ch) in line.char_indices() {
-            let w = if ch == '\t' {
-                let stop = (col / 4 + 1) * 4;
-                ((stop - col) as u32) * space_w
-            } else {
-                let mut cb = [0u8; 4];
-                let cs = ch.encode_utf8(&mut cb);
-                text_w(cs, 1) as u32
-            };
-            if rel < acc + w / 2 {
-                return Some(ls + bi);
-            }
-            acc += w;
-            col = if ch == '\t' { (col / 4 + 1) * 4 } else { col + 1 };
-        }
-        // 行尾空白右侧：点在行尾之后仍归行尾。
-        Some(le)
+        Some(ls + paint::ed_hit_offset(line, x.saturating_sub(text_x)))
     }
 
     // ---- 图片查看器几何（host-ui `ui/apps/photos-app.slint` 逐项对齐） ----
@@ -8399,6 +8387,25 @@ impl Desktop {
             return self.photos_action(PhotoAction::Next);
         }
         Update::none()
+    }
+
+    /// 切换光标平面，返回需要擦除或补画软件指针的区域。默认由桌面绘制。
+    pub fn set_hardware_cursor(&mut self, enabled: bool) -> Update {
+        if self.hardware_cursor == enabled {
+            return Update::none();
+        }
+        self.hardware_cursor = enabled;
+        Update::one(self.cursor_rect(self.ptr.0, self.ptr.1))
+    }
+
+    /// 屏幕热点位置和当前形状。控件绘制时会登记命中，故应在重绘脏区后读取。
+    pub fn cursor_state(&self) -> (u16, u16, CursorKind) {
+        (self.ptr.0, self.ptr.1, self.cursor_shape())
+    }
+
+    /// 生成透明底、热点 (16, 16) 的 64×64 非预乘 ARGB 图像。仅形状变化时需要。
+    pub fn render_cursor(&self, pixels: &mut [u32; 4096]) {
+        paint::render_cursor(self.cursor_shape(), pixels);
     }
 
     /// 指针覆盖的屏幕矩形：普通箭头热点在左上尖端（x..x+12、y..y+19）；
@@ -8874,6 +8881,10 @@ impl Desktop {
                             k += 1;
                         }
                         return Some(hdr);
+                    }
+                    // 把整条热区交给 merge_cursor_move，硬件光标移入移出也会刷新远端滑块。
+                    if let Some(rail) = self.files_scroll_at(x, y) {
+                        return Some(rail);
                     }
                     let max_rows = self.files_max_rows();
                     let scroll = self.files.scroll as usize;
@@ -9404,14 +9415,9 @@ App::Monitor => {
         old_hover: Option<Rect>,
         new_hover: Option<Rect>,
     ) {
-        if old != new {
-            let oc = self.cursor_rect(old.0, old.1);
-            let nc = self.cursor_rect(new.0, new.1);
-            u.merge(Update::one(rect_union(oc, nc)));
-        } else {
-            // 指针没动但所处控件/拖拽状态可能变了（手形 ↔ 箭头 ↔ 拉伸箭头），
-            // 重画指针覆盖区让下一帧重新登记命中并更新形状。
-            u.push(self.cursor_rect(new.0, new.1));
+        if !self.hardware_cursor {
+            // 同位置也可能因点击或拖拽状态变化切换形状。
+            u.push(rect_union(self.cursor_rect(old.0, old.1), self.cursor_rect(new.0, new.1)));
         }
         if old_hover != new_hover {
             if let Some(r) = old_hover {
@@ -9502,7 +9508,23 @@ App::Monitor => {
                 blurred_settings = Some(self.win_rect(App::Settings));
             }
         }
-        let mut u = self.on_click_inner(x, y);
+        let mut u = if let Some(panel) = paint::editor_ime_panel(self)
+            .filter(|p| rect_contains(*p, x, y) && self.top_app_at(x, y) == Some(App::Editor))
+        {
+            if let Some(layout) = aui_ime::BoxLayout::compute(self.ed_ime.candidates()) {
+                if y - panel.origin.y.0 >= paint::PREEDIT_H {
+                    self.editor_ime_commit(((x - panel.origin.x.0) / layout.cell_w) as u8);
+                }
+            }
+            self.editor_dirty()
+        } else {
+            let cancelled = self.cancel_editor_ime();
+            let mut u = self.on_click_inner(x, y);
+            if cancelled {
+                u.merge(self.editor_dirty());
+            }
+            u
+        };
         if let Some(r) = closed_dd {
             u.push(r);
         }
@@ -10094,6 +10116,8 @@ App::Monitor => {
                         self.settings_scroll = self.settings_scroll.min(max_s);
                     } else if app == App::Editor {
                         self.editor.page_rows = self.editor_visible();
+                    } else if app == App::Files {
+                        self.files.clamp_scroll(self.files_max_rows());
                     }
                     let new_dirty = self.win_dirty_rect(app);
                     u.push(old_dirty);
@@ -10150,6 +10174,7 @@ App::Monitor => {
                 let nx = (x as i32 - self.drag_dx as i32).clamp(0, max_x as i32) as u16;
                 let ny = (y as i32 - self.drag_dy as i32).clamp(0, max_y as i32) as u16;
                 if nx != self.wins[idx].x || ny != self.wins[idx].y {
+                    self.window_moved = true;
                     let old_dirty = self.win_dirty_rect(App::ALL[idx]);
                     self.wins[idx].x = nx;
                     self.wins[idx].y = ny;
@@ -10337,7 +10362,11 @@ App::Monitor => {
         let old_hover = self.hover_rect_at(old.0, old.1);
         self.ptr = (x, y);
         self.cancel_icon_drag();
+        let cancelled = self.cancel_editor_ime();
         let mut u = self.on_right_click_inner(x, y);
+        if cancelled {
+            u.merge(self.editor_dirty());
+        }
         let new_hover = self.hover_rect_at(x, y);
         self.merge_cursor_move(&mut u, old, (x, y), old_hover, new_hover);
         if let Some(r) = self.dock_visibility_dirty(old, (x, y)) {
@@ -10651,6 +10680,9 @@ App::Monitor => {
                 && rect_contains(self.content_rect(app), x, y)
             {
                 if x >= self.files_right_x() && rect_contains(self.files_card_rect(), x, y) {
+                    if self.files_scroll_at(x, y).is_some() {
+                        return u;
+                    }
                     let mut menu_row = -1i16;
                     let max_rows = self.files_max_rows();
                     let scroll = self.files.scroll as usize;
@@ -10907,7 +10939,6 @@ App::Monitor => {
                 let next = (cur - delta.signum() * 3).clamp(0, max_scroll as i32) as u8;
                 if next != self.files.scroll {
                     self.files.scroll = next;
-                    self.mark_scroll_flash(app);
                     return Update::one(self.content_rect(app));
                 }
             }
@@ -11003,8 +11034,88 @@ App::Monitor => {
         Update::none()
     }
 
+    fn clear_pinyin_limit(&mut self) {
+        if self.editor.notice == Some(PINYIN_FULL) {
+            self.editor.notice = None;
+        }
+    }
+
+    fn cancel_editor_ime(&mut self) -> bool {
+        self.clear_pinyin_limit();
+        self.ed_ime.cancel()
+    }
+
+    /// 写入方拒绝时保留原组合串和候选，允许更正、重试或取消。
+    fn editor_ime_commit(&mut self, index: u8) {
+        if index < self.ed_ime.cand_len {
+            self.ed_ime.sel = index;
+            let editor = &mut self.editor;
+            if self.ed_ime.commit_with(|word| editor.commit_text(word)) {
+                // 查找框提交后可能跳到视口外的匹配行，鼠标和键盘选词都要跟随。
+                self.editor.ensure_cursor_visible(self.editor_visible());
+            }
+        }
+    }
+
+    fn editor_ime_key(&mut self, key: u8) -> bool {
+        if self.settings_ui.input.keyboard_layout != 1
+            || self.focused_app() != Some(App::Editor)
+            || self.editor.is_paged()
+            || self.ed_search_open || self.ed_menu_open >= 0 || self.ed_help_open
+            || self.ctx.open || self.launcher_open || self.control_open
+            || self.editor_cli_focused()
+            || (self.ed_todo_focus && self.editor_ide_todo_visible())
+        {
+            return false;
+        }
+        if key.is_ascii_lowercase() || key == b'\'' {
+            // 拼音缓冲已满时也消费字母，不能把溢出的字节直接送进正文。
+            if !self.ed_ime.push_letter(key) {
+                self.editor.notice = Some(PINYIN_FULL);
+            }
+        } else if self.ed_ime.state == aui_ime::State::Composing {
+            match key {
+                0x1B => { self.cancel_editor_ime(); }
+                0x7F => {
+                    self.ed_ime.backspace();
+                    self.clear_pinyin_limit();
+                }
+                b' ' | b'1'..=b'5' => {
+                    let index = if key == b' ' { self.ed_ime.sel } else { key - b'1' };
+                    self.editor_ime_commit(index);
+                    return true;
+                }
+                b'\r' | b'\n' => {
+                    // 回车保留原拼音，未知词也有明确的直接输入路径。
+                    if self.editor.commit_text(self.ed_ime.composing()) {
+                        self.cancel_editor_ime();
+                    }
+                }
+                // Tab、Ctrl 快捷键由原有路由处理；其他可打印键不穿透到正文。
+                0x20..=0x7e => {}
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+        self.editor.ensure_cursor_visible(self.editor_visible());
+        true
+    }
+
     /// 键盘输入：可打印 ASCII、退格、回车、Esc。
     pub fn on_key(&mut self, key: u8) -> Update {
+        if self.editor_ime_key(key) {
+            return self.editor_dirty();
+        }
+        let cancelled = self.cancel_editor_ime();
+        let mut u = self.dispatch_key(key);
+        if cancelled {
+            u.merge(self.editor_dirty());
+        }
+        u
+    }
+
+    fn dispatch_key(&mut self, key: u8) -> Update {
         if self.ed_menu_open >= 0 {
             if key == 0x1B {
                 self.close_editor_menu();
@@ -11148,7 +11259,7 @@ App::Monitor => {
                 self.files.key(key);
                 return Update::one(c);
             }
-            return Update::none();
+            return self.files_nav_key(key);
         }
         let Some(app) = self.focused_app() else {
             return Update::none();
@@ -11175,6 +11286,9 @@ App::Monitor => {
                 Update::none()
             }
             App::Files => {
+                if key == b'\t' {
+                    return self.files_nav_key(key);
+                }
                 if self.files.key(key) {
                     Update::one(self.content_rect(app))
                 } else {
@@ -11255,9 +11369,8 @@ App::Monitor => {
                 if key == 0x17 {
                     return self.run_editor_menu_action(crate::editor_menu::EdMenuAction::CloseEditor);
                 }
-                if key == 0x13 && self.ed_file.read_only {
-                    self.editor.notice = Some("只读卷：不能写回根卷");
-                    return Update::one(self.win_dirty_rect(App::Editor));
+                if key == 0x13 {
+                    return self.run_editor_menu_action(crate::editor_menu::EdMenuAction::Save);
                 }
                 if self.editor.handle_byte(key) {
                     let vis = self.editor_visible();
@@ -11276,7 +11389,7 @@ App::Monitor => {
                 if self.settings_ui.inputs.key(key) {
                     Update::one(self.win_rect(App::Settings))
                 } else {
-                    Update::none()
+                    self.access_key(key)
                 }
             }
             App::Calculator => {
@@ -11326,6 +11439,12 @@ App::Monitor => {
         let Some(app) = self.focused_app() else {
             return Update::none();
         };
+        if app == App::Files {
+            return self.files_nav_key(k);
+        }
+        if app == App::Settings {
+            return self.access_key(k);
+        }
         #[cfg(feature = "qalc")]
         if app == App::Calculator {
             if self.calc.handle_ui_key(k) {
@@ -11428,6 +11547,10 @@ App::Monitor => {
                 Update::none()
             };
         }
+        // 与字符键分派保持一致，预览区的 Delete 和 Ctrl+方向键不能改动正文。
+        if self.ed_todo_focus && self.editor_ide_todo_visible() && !self.ed_cli_focus {
+            return Update::none();
+        }
         if self.ed_cli_focus && self.editor_ide_terminal_visible() {
             let code = k & !(aui_editor::UI_SHIFT | aui_editor::UI_CTRL);
             let changed = match code {
@@ -11440,6 +11563,14 @@ App::Monitor => {
             } else {
                 Update::none()
             };
+        }
+        if self.ed_ime.state == aui_ime::State::Composing {
+            match k {
+                aui_editor::UI_LEFT | aui_editor::UI_UP => { self.ed_ime.prev_candidate(); }
+                aui_editor::UI_RIGHT | aui_editor::UI_DOWN => { self.ed_ime.next_candidate(); }
+                _ => {}
+            }
+            return self.editor_dirty();
         }
         self.editor.page_rows = self.editor_visible();
         if self.editor.handle_ui_key(k) {
@@ -11469,10 +11600,15 @@ App::Monitor => {
     pub fn tick(&mut self, uptime_micros: Option<u64>) -> Update {
         let mut u = Update::none();
         let next = uptime_micros.map(|us| (us / 1_000_000).min(u32::MAX as u64) as u32);
+        let moved = core::mem::take(&mut self.window_moved);
         if next != self.uptime_secs {
+            // 拖窗时只省掉未变的 HH:MM。玻璃会把时钟扩绘到整条任务栏，
+            // 与窗口合并后可能触发整屏提交。小组件显示秒数，仍须每秒刷新。
+            if !moved || next.map(|s| s / 60) != self.uptime_secs.map(|s| s / 60) {
+                u.push(self.taskbar_time_rect());
+            }
             self.uptime_secs = next;
             self.monitor.tick();
-            u.push(self.taskbar_time_rect());
             u.push(self.widgets_rect(0));
             u.push(self.widgets_rect(1));
             let mi = App::Monitor.index();
@@ -11676,6 +11812,7 @@ App::Monitor => {
         let mut u = Update::none();
         let old_focus = self.focus;
         if old_focus >= 0 && old_focus != app.index() as i8 {
+            self.cancel_editor_ime();
             let w = &self.wins[old_focus as usize];
             if w.open && !w.minimized {
                 u.push(self.win_dirty_rect(App::ALL[old_focus as usize]));
@@ -11719,6 +11856,7 @@ App::Monitor => {
                 u.push(self.win_dirty_rect(App::ALL[old]));
             }
         }
+        self.cancel_editor_ime();
         self.focus = app.index() as i8;
         self.stack_push(app.index());
         u.push(self.win_dirty_rect(app));
@@ -11759,6 +11897,9 @@ App::Monitor => {
             return Update::none();
         }
         let old_rect = self.win_dirty_rect(app);
+        if app == App::Editor {
+            self.cancel_editor_ime();
+        }
         self.wins[idx].minimized = true;
         self.stack_remove(idx);
         let mut u = Update::none();
@@ -11780,6 +11921,9 @@ App::Monitor => {
     }
 
     fn close_app(&mut self, app: App) -> Update {
+        if app == App::Editor {
+            self.cancel_editor_ime();
+        }
         let idx = app.index();
         if !self.wins[idx].open {
             return Update::none();
@@ -11800,6 +11944,9 @@ App::Monitor => {
         self.wins[idx].open = false;
         self.wins[idx].minimized = false;
         self.wins[idx].maximized = false;
+        if app == App::Settings {
+            self.access_focus = None;
+        }
         if app == App::Terminal {
             self.term_settings_open = false;
         }
@@ -11854,6 +12001,9 @@ App::Monitor => {
         }
         let old_rect = self.win_dirty_rect(app);
         self.wins[idx].maximized = !self.wins[idx].maximized;
+        if app == App::Files {
+            self.files.clamp_scroll(self.files_max_rows());
+        }
         let new_rect = self.win_dirty_rect(app);
         let mut u = Update::none();
         u.push(old_rect);
@@ -12081,7 +12231,7 @@ App::Monitor => {
         Update::none()
     }
 
-    fn open_target(&mut self, t: OpenTarget) -> Update {
+    fn open_target(&mut self, t: OpenTarget, slot: u8) -> Update {
         let app = match t {
             OpenTarget::Editor => App::Editor,
             OpenTarget::Photos => App::Photos,
@@ -12090,7 +12240,9 @@ App::Monitor => {
         };
         if app == App::Editor {
             if let Some(req) = self.files.take_opened_request() {
-                // 先更新标签/语言；内核桌面循环随后按此请求读取只读 FAT32 内容。
+                // 树、搜索和文件列表都要带上实际来源，不能用当前浏览目录猜测。
+                self.ed_on_w = slot == FileDir::Usb.index();
+                self.editor_save_req = None;
                 self.ed_file.set(req.name(), req.docs, true);
                 self.ed_lang = aui_editor::Lang::from_filename(req.name());
                 self.ed_tab_pinned = false;
@@ -12196,14 +12348,20 @@ App::Monitor => {
         self.editor_cli_dirty()
     }
 
-    /// 内核把只读 FAT32 读到的 UTF-8 文本交给编辑器（小文件完整加载）。
+    /// 内核交付完整小文件。根卷保持只读，/w 文件也只允许另存副本。
     pub fn apply_editor_file(&mut self, req: OpenFileRequest, contents: &str) -> Update {
-        self.ed_file.set(req.name(), req.docs, true);
+        self.cancel_editor_ime();
+        self.ed_on_w &= self.ed_req == req && !req.docs;
+        self.ed_file.set(req.name(), req.docs, !self.ed_on_w);
         self.ed_lang = aui_editor::Lang::from_filename(req.name());
         self.ed_req = req;
         self.editor.load_text(contents);
         self.editor.page_rows = self.editor_visible();
-        self.editor.notice = Some("只读卷：修改不会写回根卷");
+        self.editor.notice = Some(if self.ed_on_w {
+            "保存将新建副本"
+        } else {
+            "只读卷：修改不会写回根卷"
+        });
         self.editor_drag = false;
         self.editor_todo_preview_clear_selection();
         self.editor_open_req = None;
@@ -12226,6 +12384,7 @@ App::Monitor => {
         self.ed_file.set(req.name(), req.docs, true);
         self.ed_lang = aui_editor::Lang::from_filename(req.name());
         self.ed_req = req;
+        self.cancel_editor_ime();
         self.editor
             .load_paged_window(contents, base, line_base, lines_known, size, at_eof);
         self.editor.page_rows = self.editor_visible();
@@ -12292,6 +12451,7 @@ App::Monitor => {
 
     /// 内核打开文件失败（不存在 / 过大 / 非 UTF-8 / 读盘错误）。
     pub fn fail_editor_file(&mut self, req: OpenFileRequest, notice: &'static str) -> Update {
+        self.cancel_editor_ime();
         self.ed_file.set(req.name(), req.docs, true);
         self.ed_lang = aui_editor::Lang::Plain;
         self.ed_req = req;
@@ -12334,7 +12494,7 @@ App::Monitor => {
             0 => self.files.clear_notice(),
             1 | 2 => {
                 if let Some(t) = self.files.activate_selected() {
-                    return self.open_target(t);
+                    return self.open_target(t, self.files.cur_slot());
                 }
             }
             3 => {
@@ -12479,6 +12639,9 @@ App::Monitor => {
             }
             return Update::one(c);
         }
+        if self.files_scroll_at(x, y).is_some() {
+            return Update::none();
+        }
         let max_rows = self.files_max_rows();
         let scroll = self.files.scroll as usize;
         let visible = self.files.visible_len();
@@ -12486,17 +12649,15 @@ App::Monitor => {
         while row < max_rows && scroll + row < visible {
             let rr = self.files_row_rect(row);
             if rect_contains(rr, x, y) {
+                if !self.files_list_active() {
+                    return Update::none();
+                }
                 let model_row = scroll + row;
-                if self.files.show_checkboxes && x < rr.origin.x.0 + 34 {
+                if self.files.show_checkboxes && x < rr.origin.x.0 + files_navigation::CHECK_WIDTH {
                     self.files.toggle_row(model_row);
                     return Update::one(c);
                 }
-                let target = self.files.activate_row(model_row);
-                let mut u = Update::one(c);
-                if let Some(t) = target {
-                    u.merge(self.open_target(t));
-                }
-                return u;
+                return self.files_click_row(model_row);
             }
             row += 1;
         }
@@ -13112,6 +13273,10 @@ App::Monitor => {
         let c = self.content_rect(App::Editor);
         match action {
             A::NewTextFile => {
+                self.cancel_editor_ime();
+                self.ed_on_w = false;
+                self.editor_open_req = None;
+                self.editor_save_req = None;
                 self.ed_file.set("未命名.txt", false, false);
                 self.ed_lang = aui_editor::Lang::Plain;
                 self.ed_tab_pinned = false;
@@ -13124,11 +13289,7 @@ App::Monitor => {
             }
             A::OpenFile => self.open_app(App::Files),
             A::Save => {
-                if self.ed_file.read_only {
-                    self.editor.notice = Some("只读卷：不能写回根卷");
-                } else {
-                    self.editor.mark_saved();
-                }
+                self.request_editor_save();
                 Update::one(c)
             }
             A::CloseEditor => self.close_app(App::Editor),
@@ -13422,7 +13583,7 @@ App::Monitor => {
                     }
                     if let Some(target) = self.files.activate_tree_file(info.slot, info.entry_idx as usize)
                     {
-                        return self.open_target(target);
+                        return self.open_target(target, info.slot);
                     }
                     return Update::one(c);
                 }
@@ -13577,6 +13738,9 @@ App::Monitor => {
 
     /// 内核回填真实文件系统目录快照（ADR-812）；替换文件管理器的演示目录树。
     pub fn apply_fs_snapshot(&mut self, snap: &FsSnapshot) -> Update {
+        self.editor_can_save = snap.mounted && !snap.read_only && snap.dirs.iter()
+            .take(snap.len as usize)
+            .any(|dir| dir.slot == FileDir::Usb.index() && dir.writable);
         self.files.apply_snapshot(snap);
         self.ed_tree_root_closed = false;
         self.ed_tree_collapsed = 0;
@@ -14300,7 +14464,7 @@ App::Monitor => {
             6 => {
                 let mut buf = [0u8; 48];
                 let mut n = 0usize;
-                let prefix: &[u8] = if self.ed_file.docs { b"/DOCS/" } else { b"/" };
+                let prefix: &[u8] = if self.ed_on_w { b"/w/" } else if self.ed_file.docs { b"/DOCS/" } else { b"/" };
                 let mut i = 0usize;
                 while i < prefix.len() && n < buf.len() {
                     buf[n] = prefix[i];
@@ -14326,7 +14490,11 @@ App::Monitor => {
                 } else {
                     FileDir::Root.index()
                 };
-                self.files.show_tree_dir(slot);
+                if self.ed_on_w {
+                    self.files.open(FileDir::Usb);
+                } else {
+                    self.files.show_tree_dir(slot);
+                }
                 self.open_app(App::Files)
             }
             10 => {

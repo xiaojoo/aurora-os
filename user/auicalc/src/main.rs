@@ -212,7 +212,8 @@ type RouterCell = SingleThreaded<aui_input::Router>;
 /// （ADR-629 实测：32 节点缓冲 = 4128 字节就已经撞穿过）。
 type CompBuf = SingleThreaded<aui_compositor::Compositor>;
 
-static COMP: CompBuf = SingleThreaded::new(aui_compositor::Compositor::new(0xFF20_2020));
+const SCREEN_FORMAT: aui_render::PixelFormat = aui_render::PixelFormat::StraightArgb8888;
+static COMP: CompBuf = SingleThreaded::new(aui_compositor::Compositor::with_format(0xFF20_2020, SCREEN_FORMAT));
 
 /// **ADR-660：合成用的像素缓冲 —— 必须放静态量。**
 ///
@@ -509,7 +510,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 stride: 240,
                 opaque: true,
             };
-            if comp.commit(win, surf) {
+            if comp.commit_with_format(win, surf, SCREEN_FORMAT) {
                 composed = comp.damage().len() as u32;
             }
         }
@@ -528,7 +529,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                 stride: 240,
                 opaque: true,
             };
-            if comp.commit(win, surf) {
+            if comp.commit_with_format(win, surf, SCREEN_FORMAT) {
                 // SAFETY: 单线程，且只跑一次。
                 let cbuf = unsafe { COMP_PX.get() };
                 let cptr: *mut u32 = cbuf.as_mut_ptr();
@@ -560,7 +561,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                         stride: 32,
                         opaque: true,
                     };
-                    if comp.commit(w2, surf2) {
+                    if comp.commit_with_format(w2, surf2, SCREEN_FORMAT) {
                         let _ = comp.composite(&mut ct);
                     }
                 }
@@ -585,7 +586,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
                         stride: 32,
                         opaque: true,
                     };
-                    if comp.commit(w3, surf3) {
+                    if comp.commit_with_format(w3, surf3, SCREEN_FORMAT) {
                         let _ = comp.composite(&mut ct);
                     }
                 }

@@ -19,5 +19,29 @@ aui-calc = { path = "../aui-calc" }
 # **ADR-557**：Dock 悬停预览接线（§3.8 / G9）。
 aui-shell = { path = "../aui-shell" }
 
+[dev-dependencies]
+aui-desktop = { path = "../aui-desktop" }
+aui-widgets = { path = "../aui-widgets" }
+
+[[example]]
+name = "golden"
+test = true
+
+[[example]]
+name = "glass"
+test = true
+
+[[example]]
+name = "two_clients"
+test = true
+
+[[example]]
+name = "software_frame"
+test = true
+
+[[example]]
+name = "controls"
+test = true
+
 [lints]
 workspace = true

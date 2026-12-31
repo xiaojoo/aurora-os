@@ -231,6 +231,41 @@ pub fn ui_glyph(c: char, weight: FontWeight) -> Option<GlyphRows> {
     Some(GlyphRows::Ui(data))
 }
 
+/// 外部文本的缺字框沿用原来的 8/14px 进宽。保留 `ui_glyph` 的缺字信号，
+/// 内置文案检查不能把此框当成真实字形。空白与控制符只推进，不画框。
+pub fn ui_fallback(c: char) -> GlyphRows {
+    const fn record(advance: u8, visible: bool) -> [u8; aui_font::RECORD_SIZE] {
+        let mut bytes = [0; aui_font::RECORD_SIZE];
+        bytes[130] = advance;
+        if visible {
+            // 两侧各留一像素。行格式与 ADR-804 的 UI 位图相同。
+            let width = advance - 2;
+            bytes[128] = 1;
+            bytes[129] = width;
+            let edge = u64::MAX << (64 - 4 * width);
+            let sides = (0xf_u64 << 60) | (0xf_u64 << (64 - 4 * width));
+            let mut y = 2;
+            while y < 14 {
+                let row = if y == 2 || y == 13 { edge } else { sides };
+                let mut i = 0;
+                while i < 8 {
+                    bytes[y * 8 + i] = row.to_le_bytes()[i];
+                    i += 1;
+                }
+                y += 1;
+            }
+        }
+        bytes
+    }
+    let data = match (c as u32 >= 0x1100, c.is_control() || c.is_whitespace()) {
+        (false, false) => &const { record(8, true) },
+        (true, false) => &const { record(14, true) },
+        (false, true) => &const { record(8, false) },
+        (true, true) => &const { record(14, false) },
+    };
+    GlyphRows::Ui(data)
+}
+
 /// 按字符取它占几个半角字宽（AUI §7.6「CJK 全角」）。
 ///
 /// ## 判据要的东西
@@ -1488,6 +1523,35 @@ mod tests {
                     }
                 }
                 assert!(ink > 0, "{ch:?} ({weight:?}) 必须有墨迹");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_ui_glyph_uses_visible_box_with_width_class() {
+        for (ch, width, advance) in [('\u{0378}', 6u8, 8u8), ('\u{10FFFF}', 12, 14)] {
+            let g = ui_fallback(ch);
+            assert_eq!(g.width(), width, "{ch:?} 缺字框宽度");
+            assert_eq!(g.advance(), advance, "{ch:?} 缺字框推进");
+            assert!(
+                (0..g.height()).any(|row| (0..g.width()).any(|col| g.alpha(row as usize, col) > 0)),
+                "{ch:?} 缺字框必须可见"
+            );
+            // 框的四角留空，避免误认为一个实心字形。
+            assert_eq!(g.alpha(0, 0), 0);
+            assert_eq!(g.alpha(15, width - 1), 0);
+        }
+    }
+
+    #[test]
+    fn unknown_ui_whitespace_advances_without_drawing() {
+        for (ch, advance) in [('\t', 8), ('\u{00A0}', 8), ('\u{3000}', 14)] {
+            let g = ui_fallback(ch);
+            assert_eq!(g.advance(), advance, "{ch:?} 空白推进");
+            // 空白没有墨迹位图。检查完整的推进区域，避免在零宽位图上取最大值。
+            assert_eq!(g.width(), 0, "{ch:?} 空白不应绘制缺字框");
+            for y in 0..g.height() {
+                assert!((0..advance).all(|x| g.alpha(y as usize, x) == 0));
             }
         }
     }

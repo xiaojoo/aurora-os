@@ -1,0 +1,18 @@
+{
+  "control": {
+    "qemu": {
+      "micro": 1,
+      "minor": 2,
+      "major": 10
+    },
+    "model": "virtio-gpu-pci",
+    "display": "none",
+    "pci": "1af4:1050",
+    "guest": "prelaunch",
+    "offered": "0000010130000002",
+    "selected": "0000000100000000",
+    "count": 0,
+    "capsets": [],
+    "reset": true
+  }
+}

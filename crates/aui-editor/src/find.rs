@@ -119,7 +119,23 @@ impl FindState {
         true
     }
 
-    /// 删除当前焦点字段最后一个完整 UTF-8 字符。
+    /// 向当前焦点字段一次性追加完整文本，容量不足时原样保留。
+    pub(crate) fn push_text(&mut self, text: &str) -> bool {
+        let (buf, len) = if self.replace_mode && self.focus == 1 {
+            (&mut self.rbuf, &mut self.rlen)
+        } else {
+            (&mut self.qbuf, &mut self.qlen)
+        };
+        let start = *len as usize;
+        if text.len() > FIND_CAP - start {
+            return false;
+        }
+        buf[start..start + text.len()].copy_from_slice(text.as_bytes());
+        *len += text.len() as u8;
+        true
+    }
+
+    /// 删除当前焦点字段最后一个完整字素簇。
     pub fn pop_char(&mut self) -> bool {
         let (buf, len) = if self.replace_mode && self.focus == 1 {
             (&mut self.rbuf, &mut self.rlen)
@@ -129,21 +145,16 @@ impl FindState {
         if *len == 0 {
             return false;
         }
-        let mut i = *len as usize - 1;
-        while i > 0 && (buf[i] & 0xC0) == 0x80 {
-            i -= 1;
-        }
-        *len = i as u8;
+        let Ok(text) = core::str::from_utf8(&buf[..*len as usize]) else {
+            return false;
+        };
+        *len = crate::grapheme::floor(text, text.len() - 1) as u8;
         true
     }
 
     /// 设置查询串（非法 UTF-8 部分忽略；超过上限截断）。
     pub fn set_query(&mut self, s: &str) {
-        let n = s.len().min(FIND_CAP);
-        let mut cut = n;
-        while cut > 0 && !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = crate::grapheme::floor(s, FIND_CAP);
         self.qbuf[..cut].copy_from_slice(&s.as_bytes()[..cut]);
         self.qlen = cut as u8;
     }
@@ -166,6 +177,9 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 fn boundary_ok(hay: &str, s: usize, e: usize, opts: FindOptions) -> bool {
+    if !crate::grapheme::is_boundary(hay, s) || !crate::grapheme::is_boundary(hay, e) {
+        return false;
+    }
     if !opts.whole_word {
         return true;
     }

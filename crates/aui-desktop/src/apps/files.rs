@@ -607,6 +607,8 @@ struct Clipboard {
 /// AUI 文件管理器状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilesState {
+    // 切目录、换快照或重排后，即使同槽同名也不能复用旧语义节点。
+    pub(crate) list_generation: u64,
     dirs: [DirData; DIR_POOL],
     dir_len: u8,
     trash: [TrashData; TRASH_CAP],
@@ -689,6 +691,7 @@ impl FilesState {
     /// 零初始化基线（编译期常量）：`Desktop` 初始化时直接内联到字段，
     /// 避免 debug 构建在启动栈上再复制一份 6 KiB 的 `FilesState` 临时值。
     pub const EMPTY: Self = Self {
+        list_generation: 0,
         dirs: [DirData::EMPTY; DIR_POOL],
         dir_len: BASE_DIRS as u8,
         trash: [TrashData::EMPTY; TRASH_CAP],
@@ -744,7 +747,10 @@ impl FilesState {
 
     /// 原地恢复默认文件树并打开文档目录（不产生大结构体返回值）。
     pub fn reset_defaults(&mut self) {
+        let generation = self.list_generation;
         *self = Self::EMPTY;
+        self.list_generation = generation;
+        self.invalidate_nodes();
         self.build_initial_tree();
         self.history[0] = FileDir::Documents.index();
         self.hist_len = 1;
@@ -1061,7 +1067,12 @@ impl FilesState {
         self.dir == FileDir::Trash
     }
 
+    fn invalidate_nodes(&mut self) {
+        self.list_generation = self.list_generation.wrapping_add(1);
+    }
+
     fn reset_view_state(&mut self) {
+        self.invalidate_nodes();
         self.sel = -1;
         self.selected = 0;
         self.scroll = 0;
@@ -1773,6 +1784,7 @@ impl FilesState {
     }
 
     fn sort_current(&mut self) {
+        self.invalidate_nodes();
         if self.is_trash() {
             return;
         }
@@ -2624,6 +2636,7 @@ impl FilesState {
             }
             i += 1;
         }
+        self.invalidate_nodes();
         self.dirs[slot].entries = keep;
         self.dirs[slot].len = keep_len as u8;
         let mut m = 0usize;
@@ -2654,6 +2667,7 @@ impl FilesState {
             self.set_notice("请选择要还原的项目");
             return false;
         }
+        self.invalidate_nodes();
         let old = self.trash;
         let old_len = self.trash_len as usize;
         let selected = self.selected;
@@ -2714,6 +2728,7 @@ impl FilesState {
         if !self.is_trash() || self.selected == 0 {
             return false;
         }
+        self.invalidate_nodes();
         let old = self.trash;
         let old_len = self.trash_len as usize;
         self.trash_len = 0;

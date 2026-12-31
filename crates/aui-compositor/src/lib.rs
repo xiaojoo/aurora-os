@@ -5,15 +5,16 @@
 //! 1. **固定数组而非 `Vec`** —— `no_std`，且窗口数本来就有上限。
 //! 2. **damage 是一张表而非一个矩形** —— 只保留并集会把中间无关区域也重绘，
 //!    那正是 S9o 的卡顿来源。
-//! 3. **不 commit 就不更新** —— `add_window` 只给位置，像素只能通过 `commit` 进来。
+//! 3. **不提交就不更新** —— `add_window` 只给位置。可持久提交，或在合成时整批借入快照。
 //!    「创建了窗口但没 commit」是一个真实且常见的状态。
 
 #![cfg_attr(not(test), no_std)]
 
 use aui_core::{PixelTarget, Point, Px, Rect};
+use aui_render::{blend_over, PixelFormat, Rgba8888};
+use core::num::NonZeroU64;
 
-
-/// 同时可见窗口上限。
+/// 同时打开的窗口上限，包括隐藏和还未提交首帧的窗口。
 ///
 /// **与 `aui_core::MAX_CHILDREN` 同一条纪律**：栈数组不跟容量走。
 pub const MAX_WINDOWS: usize = 16;
@@ -25,15 +26,35 @@ pub const MAX_DAMAGE: usize = 32;
 
 /// 一块可合成的表面。
 ///
-/// 像素是**预乘 RGBA8888**，与 `aui_core::DrawCmd::FillRect` 同一个约定。
+/// [`Compositor::commit`] 默认与绘制命令一样用预乘 RGBA8888。
+/// 其他格式通过 [`Compositor::commit_with_format`] 与该帧一起登记。
 #[derive(Clone, Copy)]
 pub struct Surface<'a> {
-    /// 像素（预乘 RGBA8888）。
+    /// 按提交格式打包的像素。
     pub pixels: &'a [u32],
     /// 每行像素数。
     pub stride: usize,
-    /// 是否不透明（不透明时跳过混合，快一倍）。
+    /// 调用者保证所有像素都不透明时允许跳过混合。
     pub opaque: bool,
+}
+
+/// 一个紧排、不透明的小端 XRGB8888 快照。仅借用到本次合成结束。
+/// 句柄来自同一个合成器。新提交置 changed，重绘露出区时可重传未变的快照。
+#[derive(Clone, Copy)]
+pub struct XrgbFrame<'a> {
+    pub handle: u64,
+    pub pixels: &'a [u8],
+    pub changed: bool,
+}
+
+impl Surface<'_> {
+    fn covers(&self, rect: Rect) -> bool {
+        let (w, h) = (usize::from(rect.w.0), usize::from(rect.h.0));
+        w > 0 && h > 0 && self.stride >= w
+            && (h - 1).checked_mul(self.stride)
+                .and_then(|i| i.checked_add(w))
+                .is_some_and(|end| end <= self.pixels.len())
+    }
 }
 
 /// **ADR-544**：预览取失败的两种原因。
@@ -157,17 +178,19 @@ struct Window {
     rect: Rect,
     /// `None` = 已创建但**尚未 commit**（不画任何东西）。
     surface: Option<Surface<'static>>,
+    format: PixelFormat,
     visible: bool,
-    /// **ADR-551**：永不重复的句柄。`raise` 不会改它。
-    handle: u64,
+    /// 只有空槽才没有句柄。隐藏或等待首帧不影响窗口身份。
+    handle: Option<NonZeroU64>,
 }
 
 impl Window {
     const EMPTY: Window = Window {
         rect: Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO },
         surface: None,
+        format: PixelFormat::PremultipliedRgba8888,
         visible: false,
-        handle: 0,
+        handle: None,
     };
 }
 
@@ -187,40 +210,65 @@ pub struct ComposeStats {
 /// 合成器。
 pub struct Compositor {
     windows: [Window; MAX_WINDOWS],
+    /// 分配过的下标范围。关闭时留下空槽，保持其他窗口的下标和预览错误码。
     n: usize,
     /// 底层背景（壁纸）色。
-    background: u32,
+    background: Rgba8888,
+    output: PixelFormat,
     damage: [Rect; MAX_DAMAGE],
     damage_n: usize,
+    /// 已绘制的区域和下一帧损伤分开。首次尝试上屏后冻结，直至完整回执。
+    pending: [Rect; MAX_DAMAGE],
+    pending_n: usize,
+    retrying: bool,
+    direct: bool,
     /// 脏区表溢出过（已合并为包围盒）。
     damage_overflow: bool,
-    /// **ADR-551**：下一个句柄。**只增不减** —— 句柄永不复用。
-    next_handle: u64,
+    /// ADR-551：下一个可发放的句柄。用完 u64::MAX 后永久为 None。
+    next_handle: Option<NonZeroU64>,
 }
 
 impl Compositor {
-    /// 新合成器。
+    /// 背景和输出均使用预乘 RGBA8888。
     pub const fn new(background: u32) -> Compositor {
+        Self::with_format(background, PixelFormat::PremultipliedRgba8888)
+    }
+
+    /// 指定背景的编码和目标 `fill_span` 接收的编码。
+    pub const fn with_format(background: u32, output: PixelFormat) -> Compositor {
         Compositor {
             windows: [Window::EMPTY; MAX_WINDOWS],
             n: 0,
-            background,
+            background: output.decode(background),
+            output,
             damage: [Rect { origin: Point { x: Px::ZERO, y: Px::ZERO }, w: Px::ZERO, h: Px::ZERO }; MAX_DAMAGE],
             damage_n: 0,
+            pending: [Window::EMPTY.rect; MAX_DAMAGE],
+            pending_n: 0,
+            retrying: false,
+            direct: false,
             damage_overflow: false,
             // **从 1 开始**：0 是「无句柄」哨兵。
-            next_handle: 1,
+            next_handle: Some(NonZeroU64::MIN),
         }
     }
 
-    /// 当前窗口数。
+    /// 当前打开的窗口数。遍历已经提交过的窗口请用 `live_windows`。
     pub const fn len(&self) -> usize {
-        self.n
+        let mut open = 0;
+        let mut i = 0;
+        while i < self.n {
+            if self.windows[i].handle.is_some() {
+                open += 1;
+            }
+            i += 1;
+        }
+        open
     }
 
     /// 是否为空。
     pub const fn is_empty(&self) -> bool {
-        self.n == 0
+        self.len() == 0
     }
 
     /// **创建窗口**（只给位置，**不给像素**）。
@@ -231,33 +279,49 @@ impl Compositor {
     /// 如果创建就能带像素，那条负样本就不成立。
     ///
     /// **创建就立即占用一个脏区**（新窗口位置需要重绘）。
+    /// 复用空槽时与 `raise` 一样可能移动下标。跨操作请保存句柄并用 `find` 重新定位。
     pub fn add_window(&mut self, rect: Rect) -> Option<usize> {
-        if self.n >= MAX_WINDOWS {
+        let handle = self.next_handle?;
+        // 新窗口放到最上层，其他窗口保持相对层序。满表时不消耗句柄。
+        let id = if let Some(hole) = self.windows[..self.n].iter().rposition(|w| w.handle.is_none()) {
+            self.windows[hole..self.n].rotate_left(1);
+            self.n - 1
+        } else if self.n < MAX_WINDOWS {
+            self.n += 1;
+            self.n - 1
+        } else {
             return None;
-        }
-        let id = self.n;
-        // **ADR-551**：取句柄并增。**不复用** —— 旧句柄永远指向死窗口。
-        let handle = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1);
-        self.windows[id] = Window { rect, surface: None, visible: true, handle };
-        self.n += 1;
+        };
+        self.next_handle = handle.checked_add(1);
+        self.windows[id] = Window { rect, visible: true, handle: Some(handle), ..Window::EMPTY };
         self.add_damage(rect);
         Some(id)
     }
 
-    /// **提交一帧** —— 这是像素进入合成器的**唯一通道**。
+    /// **持久提交一帧**。短期借用的替代入口见 [Self::composite_xrgb]。
     ///
-    /// 成功返回 `true`；`id` 越界或尺寸不匹配返回 `false`。
+    /// 隐藏时仍可提交。窗口已关闭、`id` 越界或尺寸不匹配时返回 `false`。
     pub fn commit(&mut self, id: usize, surface: Surface<'static>) -> bool {
-        if id >= self.n {
+        self.commit_with_format(id, surface, PixelFormat::PremultipliedRgba8888)
+    }
+
+    /// 提交指定格式的帧。步长单位是像素，最后一行末尾可省略填充。
+    pub fn commit_with_format(
+        &mut self,
+        id: usize,
+        surface: Surface<'static>,
+        format: PixelFormat,
+    ) -> bool {
+        if self.handle(id).is_none() {
             return false;
         }
         // 尺寸必须与窗口一致；不一致是客户端的错，不能默认截断
         let r = self.windows[id].rect;
-        if surface.pixels.len() < surface.stride * r.h.0 as usize {
+        if !surface.covers(r) {
             return false;
         }
         self.windows[id].surface = Some(surface);
+        self.windows[id].format = format;
         self.add_damage(r);
         true
     }
@@ -267,7 +331,7 @@ impl Compositor {
     /// **为什么旧位置也要**：否则移走后那块会留下残影。
     /// 这就是 G4 的「移动窗口后露出区正确」。
     pub fn move_window(&mut self, id: usize, to: Rect) -> bool {
-        if id >= self.n {
+        if self.handle(id).is_none() || self.windows[id].surface.is_some_and(|s| !s.covers(to)) {
             return false;
         }
         let old = self.windows[id].rect;
@@ -279,7 +343,7 @@ impl Compositor {
 
     /// 隐藏 / 显示窗口。
     pub fn set_visible(&mut self, id: usize, v: bool) -> bool {
-        if id >= self.n {
+        if self.handle(id).is_none() {
             return false;
         }
         self.windows[id].visible = v;
@@ -324,6 +388,12 @@ impl Compositor {
         }
     }
 
+    /// [`Self::preview`] 与缩略图返回的原始像素所用的格式。
+    pub fn preview_format(&self, id: usize) -> Result<PixelFormat, PreviewError> {
+        self.preview(id)?;
+        Ok(self.windows[id].format)
+    }
+
 
     /// **ADR-545：把某窗口的最后一帧缩放写进调用方缓冲**（Dock 预览用）。
     ///
@@ -358,21 +428,14 @@ impl Compositor {
             return Err(PreviewError::BufferSmall);
         }
         let s = self.preview(id)?;
-        // 源的宽高从 `stride` 与像素数推出：目标是「取最后一帧」，
-        // 而 `Surface` 只存 stride。行数 = pixels.len() / stride。
-        let sw = s.stride;
-        if sw == 0 {
-            return Err(PreviewError::BadTarget);
-        }
-        let sh = s.pixels.len() / sw;
-        if sh == 0 {
-            return Err(PreviewError::BadTarget);
-        }
+        // 行尾填充和底部缓冲余量都不属于窗口。
+        let sw = usize::from(self.windows[id].rect.w.0);
+        let sh = usize::from(self.windows[id].rect.h.0);
         let mut y = 0usize;
         while y < dh as usize {
             // **整数最近邻**：先乘后除，用 `usize` 避开溢出。
             let sy = y * sh / dh as usize;
-            let row = sy * sw;
+            let row = sy * s.stride;
             let mut x = 0usize;
             while x < dw as usize {
                 let sx = x * sw / dw as usize;
@@ -416,15 +479,9 @@ impl Compositor {
         if max_w == 0 || max_h == 0 {
             return Err(PreviewError::BadTarget);
         }
-        let s = self.preview(id)?;
-        let sw = s.stride;
-        if sw == 0 {
-            return Err(PreviewError::BadTarget);
-        }
-        let sh = s.pixels.len() / sw;
-        if sh == 0 {
-            return Err(PreviewError::BadTarget);
-        }
+        self.preview(id)?;
+        let sw = usize::from(self.windows[id].rect.w.0);
+        let sh = usize::from(self.windows[id].rect.h.0);
         // **等比：用交叉乘法比较**（sw/max_w vs sh/max_h）
         // **交叉乘法：`max_w/sw <= max_h/sh` ⇔ `max_w*sh <= max_h*sw` ⇒ 宽度先到边**
         // **先看两边都不超吗** —— 那就不缩放。
@@ -449,12 +506,11 @@ impl Compositor {
     ///
     /// 这是 G9 负样本的正面：「关闭后预览句柄失效 ⇒ **返回错误而不是野指针**」。
     pub fn close_window(&mut self, id: usize) -> bool {
-        if id >= self.n {
+        if self.handle(id).is_none() {
             return false;
         }
         let r = self.windows[id].rect;
-        self.windows[id].surface = None;
-        self.windows[id].visible = false;
+        self.windows[id] = Window::EMPTY;
         self.add_damage(r);
         true
     }
@@ -471,7 +527,7 @@ impl Compositor {
         Some(self.windows[id].rect)
     }
 
-    /// **遍历所有存活窗口的 id**，按 z 序从下到上。
+    /// 遍历有预览帧的窗口（含隐藏窗口），按 z 序从下到上。下标仅在本次快照有效。
     ///
     /// 调用方提供 `dst`，**不分配** —— 本包 `no_std` 无堆。
     /// 返回写入了几个；`dst` 不够时只写能装下的前几个。
@@ -502,38 +558,46 @@ impl Compositor {
     /// 句柄只增不减。一个已关闭窗口的句柄**永远不会指向新窗口** ——
     /// 否则「关闭后还拿着旧句柄」会静默地写到别人身上。
     pub fn handle(&self, id: usize) -> Option<u64> {
-        if id >= self.n {
-            return None;
-        }
-        Some(self.windows[id].handle)
+        self.windows.get(id)?.handle.map(NonZeroU64::get)
     }
 
-    /// **按句柄找当前的 `id`**（已关闭返 `None`）。
+    /// **按句柄找当前的 `id`**（包括等候首帧的窗口，已关闭返 `None`）。
     ///
     /// 这是「稳定句柄 → 瞬时下标」的桥。**调用方每次用前重新查一次**，
     /// 就不会被 `raise` 抛下。
     pub fn find(&self, handle: u64) -> Option<usize> {
-        if handle == 0 {
-            return None;
-        }
-        let mut i = 0usize;
-        while i < self.n {
-            if self.windows[i].handle == handle && self.windows[i].surface.is_some() {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+        let handle = NonZeroU64::new(handle)?;
+        self.windows[..self.n].iter().position(|w| w.handle == Some(handle))
     }
 
-    /// 窗口是否仍存在（按 `surface` 有没有判）。
+    /// ADR-544 的预览可用性（隐藏但有帧也为真）。判断是否仍打开请用 [`Self::handle`]。
     pub fn is_alive(&self, id: usize) -> bool {
         id < self.n && self.windows[id].surface.is_some()
     }
 
-    /// 当前脏区列表。
+    /// 待绘损伤。直接提交失败且没有新损伤时仍可见原批次（ADR-472）。
     pub fn damage(&self) -> &[Rect] {
-        self.damage.get(..self.damage_n).unwrap_or(&[])
+        if self.direct && self.damage_n == 0 {
+            self.pending_present()
+        } else {
+            &self.damage[..self.damage_n]
+        }
+    }
+
+    /// 已绘制或直接提交后等待完整回执的矩形。失败后调用者也须保留目标像素。
+    pub fn pending_present(&self) -> &[Rect] {
+        &self.pending[..self.pending_n]
+    }
+
+    fn queue_present(&mut self, r: Rect) {
+        if self.pending_n == MAX_DAMAGE {
+            // 多次离屏绘制可累积，溢出时仍覆盖所有旧区域。
+            self.pending[0] = self.pending.iter().copied().fold(r, union);
+            self.pending_n = 1;
+        } else {
+            self.pending[self.pending_n] = r;
+            self.pending_n += 1;
+        }
     }
 
     /// 脏区表是否曾溢出（已合并为包围盒）。
@@ -549,10 +613,12 @@ impl Compositor {
         if r.w.0 == 0 || r.h.0 == 0 {
             return;
         }
-        // Px::add 是饱和的：右下边溢出时会被钳到 u16::MAX
-        let right = r.origin.x.add(r.w);
-        let bottom = r.origin.y.add(r.h);
-        if right.0 == u16::MAX || bottom.0 == u16::MAX {
+        // Px::add 是饱和的，单靠比较结果会把“终点恰好是 u16::MAX”的
+        // 合法矩形和真正越界混在一起。用更宽的整数判断端点是否超过
+        // 可表示的右开边界，再交给后续的饱和几何运算。
+        let right = u32::from(r.origin.x.0) + u32::from(r.w.0);
+        let bottom = u32::from(r.origin.y.0) + u32::from(r.h.0);
+        if right > u32::from(u16::MAX) || bottom > u32::from(u16::MAX) {
             return;
         }
         // **一旦溢出，之后永远只保留一个包围盒**。
@@ -593,48 +659,112 @@ impl Compositor {
     ///
     /// **没有脏区就一个字都不写** —— 这是 S9o 的直接对应。
     pub fn composite<T: PixelTarget>(&mut self, target: &mut T) -> ComposeStats {
+        self.compose_layers(target, |_, win| Some((win.surface?, win.format)),
+            |(surface, format), x, y, dst| {
+                let src = format.decode(surface.pixels[y * surface.stride + x]);
+                if surface.opaque { src } else { blend_over(dst, src) }
+            })
+    }
+
+    /// 一次性提交并合成全部可见窗口。适用于映射可撤销、服务自行持有快照的场合。
+    /// 不混用持久提交，不保存像素或提供预览。失败批次须先从独立目标重试 present。
+    /// 漏窗、重复或过期句柄、长度不符时整批拒绝，脏区和目标均不变。
+    pub fn composite_xrgb<T: PixelTarget>(
+        &mut self, target: &mut T, frames: &[XrgbFrame<'_>],
+    ) -> Result<ComposeStats, PresentError> {
+        if self.retrying || self.pending_n != 0 {
+            return Err(PresentError::Io);
+        }
+        let mut sources = [None; MAX_WINDOWS];
+        for frame in frames {
+            let id = self.find(frame.handle).ok_or(PresentError::Invalid)?;
+            let win = self.windows[id];
+            let (w, h) = (usize::from(win.rect.w.0), usize::from(win.rect.h.0));
+            if !win.visible || sources[id].is_some() || w == 0 || h == 0
+                || (w * h).checked_mul(4) != Some(frame.pixels.len())
+            {
+                return Err(PresentError::Invalid);
+            }
+            sources[id] = Some((*frame, w));
+        }
+        if self.windows[..self.n].iter().enumerate().any(|(i, win)| {
+            win.surface.is_some() || (win.visible && sources[i].is_none())
+        }) {
+            return Err(PresentError::Invalid);
+        }
+        for (i, source) in sources.iter().enumerate() {
+            if source.is_some_and(|(frame, _)| frame.changed) {
+                self.add_damage(self.windows[i].rect);
+            }
+        }
+        Ok(self.compose_layers(target, |i, _| sources[i], |(frame, w), x, y, _| {
+            let at = (y * w + x) * 4;
+            let p = frame.pixels;
+            Rgba8888 { r: p[at + 2], g: p[at + 1], b: p[at], a: 255 }
+        }))
+    }
+
+    // 两种提交只在取得图层和解码源像素时不同，共用裁剪、层序、损伤和提交队列。
+    fn compose_layers<T: PixelTarget, S: Copy>(
+        &mut self, target: &mut T, source: impl Fn(usize, &Window) -> Option<S>,
+        over: impl Fn(S, usize, usize, Rgba8888) -> Rgba8888,
+    ) -> ComposeStats {
         let mut st = ComposeStats::default();
-        if self.damage_n == 0 {
+        // 未收到整批确认之前，不能向同一目标写下一帧。
+        if self.retrying || self.damage_n == 0 {
             return st;
         }
-        let dmgs: [Rect; MAX_DAMAGE] = self.damage;
-        let dn = self.damage_n;
-        st.damage_consumed = dn as u32;
+        let (w, h) = target.size();
+        let bounds = Rect { origin: Window::EMPTY.rect.origin, w, h };
+        st.damage_consumed = self.damage_n as u32;
         let mut counted = [false; MAX_WINDOWS];
-
-        for di in 0..dn {
-            let d = dmgs[di];
-            // 背景
-            fill(target, d, self.background, &mut st.spans);
-            // 窗口自下而上（id 小的在下）
-            let mut i = 0usize;
-            while i < self.n {
-                let w = self.windows[i];
-                if !w.visible {
-                    i += 1;
+        for di in 0..self.damage_n {
+            let Some(d) = intersect(self.damage[di], bounds) else { continue };
+            let mut layers = [None; MAX_WINDOWS];
+            let mut n = 0;
+            for (i, win) in self.windows[..self.n].iter().enumerate() {
+                if !win.visible { continue; }
+                let Some(surface) = source(i, win) else {
+                    st.skipped_uncommitted += 1;
                     continue;
-                }
-                let surf = match w.surface {
-                    Some(s) => s,
-                    None => {
-                        // **未 commit**：不画任何东西
-                        st.skipped_uncommitted += 1;
-                        i += 1;
-                        continue;
-                    }
                 };
-                let inter = intersect(w.rect, d);
-                if let Some(ir) = inter {
-                    blit_region(target, ir, w.rect, surf, &mut st.spans);
-                    // **去重**：同一窗口可能被多个脏区各合成一次，
-                    // 但它只是**一个窗口**。不去重会让计数说谎。
+                if let Some(region) = intersect(win.rect, d) {
+                    layers[n] = Some((region, win.rect.origin, surface));
+                    n += 1;
                     if !counted[i] {
                         counted[i] = true;
                         st.windows += 1;
                     }
                 }
-                i += 1;
             }
+            // 小块依次叠加。中途不量化到 ARGB，也不要求目标有像素读回能力。
+            for y in d.origin.y.0..d.origin.y.add(d.h).0 {
+                let mut x = d.origin.x.0;
+                let right = d.origin.x.add(d.w).0;
+                while x < right {
+                    let end = x.saturating_add(32).min(right);
+                    let mut row = [self.background; 32];
+                    for &(r, origin, surface) in layers[..n].iter().flatten() {
+                        if y < r.origin.y.0 || y >= r.origin.y.add(r.h).0 { continue; }
+                        for at in x.max(r.origin.x.0)..end.min(r.origin.x.add(r.w).0) {
+                            let dst = &mut row[usize::from(at - x)];
+                            *dst = over(surface, usize::from(at - origin.x.0),
+                                usize::from(y - origin.y.0), *dst);
+                        }
+                    }
+                    let mut start = x;
+                    while start < end {
+                        let color = row[usize::from(start - x)];
+                        let mut next = start + 1;
+                        while next < end && row[usize::from(next - x)] == color { next += 1; }
+                        target.fill_span(y, start, next, self.output.encode(color));
+                        st.spans = st.spans.saturating_add(1);
+                        start = next;
+                    }
+                    x = end;
+                }
+            }
+            self.queue_present(d);
         }
         self.clear_damage();
         st
@@ -664,7 +794,7 @@ impl Compositor {
 
     /// 上层窗口越高（z 序越大）。
     pub fn raise(&mut self, id: usize) -> bool {
-        if id >= self.n {
+        if self.handle(id).is_none() {
             return false;
         }
         let w = self.windows[id];
@@ -742,10 +872,11 @@ impl Compositor {
     /// 超出 32 条时取**包围盒**（不应发生，因为 `add_damage` 已合并）。
     pub fn take_damage_rects(&self) -> ([DirtyRect; MAX_DIRTY_RECTS], usize) {
         let mut out = [DirtyRect::default(); MAX_DIRTY_RECTS];
-        let n = self.damage_n.min(MAX_DIRTY_RECTS);
+        let batch = if self.pending_n > 0 { self.pending_present() } else { self.damage() };
+        let n = batch.len();
         let mut i = 0usize;
         while i < n {
-            let r = self.damage[i];
+            let r = batch[i];
             out[i] = DirtyRect {
                 w: r.w.0 as u32,
                 h: r.h.0 as u32,
@@ -768,25 +899,41 @@ impl Compositor {
     ///
     /// **第 4 步是关键**：上屏失败了还清脏区，那一帧就**永远丢了**。
     pub fn present<P: Presenter>(&mut self, p: &mut P) -> PresentOutcome {
-        if self.damage_n == 0 {
-            return PresentOutcome::default();
+        if self.pending_n == 0 {
+            if self.damage_n == 0 {
+                return PresentOutcome::default();
+            }
+            // 兼容调用方已自行绘制、只需要提交矩形的路径。
+            self.pending[..self.damage_n].copy_from_slice(&self.damage[..self.damage_n]);
+            self.pending_n = self.damage_n;
+            self.direct = true;
+            self.clear_damage();
         }
         let (rects, n) = self.take_damage_rects();
-        let slice = match rects.get(..n) {
-            Some(s) => s,
-            None => return PresentOutcome::default(),
-        };
-        match p.present(slice) {
-            Ok(k) => {
-                // **成功才清脏区**
-                self.clear_damage();
-                PresentOutcome { called: true, rects: k, ok: true }
-            }
-            Err(_) => {
-                // **失败保留脏区** —— 下一轮重试，不丢帧
-                PresentOutcome { called: true, rects: 0, ok: false }
-            }
+        let result = p.present(&rects[..n]);
+        let ok = result == Ok(n);
+        self.retrying = !ok;
+        if ok {
+            self.pending_n = 0;
+            self.direct = false;
         }
+        PresentOutcome { called: true, rects: result.unwrap_or(0), ok }
+    }
+}
+
+/// 同步 32 位表面适配器。接收的闭包返回实际搬运字节数。
+/// 与 submit::present_rects 一致，每个输入矩形独立计费，重叠区域也会重复拷贝。
+/// 后端若先合并区域，须使用合并后的同一批矩形调用本适配器。
+pub struct BytePresenter<F>(pub F);
+
+impl<F: FnMut(&[DirtyRect]) -> Result<u64, PresentError>> Presenter for BytePresenter<F> {
+    fn present(&mut self, rects: &[DirtyRect]) -> Result<usize, PresentError> {
+        let expected = rects.iter().try_fold(0_u64, |sum, r| {
+            let area = u64::from(r.w) * u64::from(r.h);
+            area.checked_mul(4).and_then(|n| sum.checked_add(n))
+        }).ok_or(PresentError::Invalid)?;
+        if (self.0)(rects)? != expected { return Err(PresentError::Io); }
+        Ok(rects.len())
     }
 }
 // --------------------------------------------------------------------------- 布局小工具
@@ -828,67 +975,6 @@ fn contains(r: Rect, p: Point) -> bool {
         && p.y.0 < r.origin.y.add(r.h).0
 }
 
-/// 用一个色填一个矩形。
-fn fill<T: PixelTarget>(t: &mut T, r: Rect, rgba: u32, spans: &mut u32) {
-    let x0 = r.origin.x.0;
-    let x1 = r.origin.x.add(r.w).0;
-    let y1 = r.origin.y.add(r.h).0;
-    let mut y = r.origin.y.0;
-    while y < y1 {
-        t.fill_span(y, x0, x1, rgba);
-        *spans += 1;
-        y += 1;
-    }
-}
-
-/// 把一块表面的子区域合成到目标。
-///
-/// `ir` 是已算好的交集（目标坐标），`wr` 是窗口矩形（用来算源偏移）。
-fn blit_region<T: PixelTarget>(
-    t: &mut T,
-    ir: Rect,
-    wr: Rect,
-    surf: Surface<'_>,
-    spans: &mut u32,
-) {
-    let sx0 = ir.origin.x.0.saturating_sub(wr.origin.x.0) as usize;
-    let sy0 = ir.origin.y.0.saturating_sub(wr.origin.y.0) as usize;
-    let y1 = ir.origin.y.add(ir.h).0;
-    let mut y = ir.origin.y.0;
-    let mut sy = sy0;
-    while y < y1 {
-        let row_base = match sy.checked_mul(surf.stride) {
-            Some(v) => v,
-            None => return,
-        };
-        let mut x = ir.origin.x.0;
-        let mut sx = sx0;
-        let x1 = ir.origin.x.add(ir.w).0;
-        while x < x1 {
-            let idx = match row_base.checked_add(sx) {
-                Some(v) => v,
-                None => return,
-            };
-            let src = match surf.pixels.get(idx) {
-                Some(v) => *v,
-                None => break,
-            };
-            if surf.opaque || (src >> 24) == 0xFF {
-                t.fill_span(y, x, x + 1, src);
-            } else if src != 0 {
-                // 透明：与已有像素混合。`PixelTarget` 没有读接口，
-                // 所以**只能写预乘合成结果**；读回由调用方保证已有底色。
-                // 本片用一个简化：不透明层直接写，半透明层交给调用方合成。
-                t.fill_span(y, x, x + 1, src);
-            }
-            *spans += 1;
-            x += 1;
-            sx += 1;
-        }
-        y += 1;
-        sy += 1;
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -904,8 +990,158 @@ mod tests {
     const GREEN: u32 = 0x00_FF_00_FF;
     const BLUE: u32 = 0x00_00_FF_FF;
 
+    #[test]
+    fn borrowed_xrgb_preflights_every_layer_and_freezes_failed_output() {
+        let mut c = Compositor::new(BG);
+        let left = c.add_window(rect(0, 0, 2, 1)).unwrap();
+        let right = c.add_window(rect(1, 0, 2, 1)).unwrap();
+        let a = XrgbFrame { handle: c.handle(left).unwrap(),
+            pixels: &[3, 2, 1, 0, 6, 5, 4, 0x80], changed: true };
+        let mut bytes = [0, 255, 0, 12, 255, 0, 0, 255];
+        let b = XrgbFrame { handle: c.handle(right).unwrap(), pixels: &bytes, changed: true };
+        let damage = c.damage().to_vec();
+        let mut out = [0; 3];
+        for frames in [&[a][..], &[a, a], &[a, XrgbFrame { handle: 99, ..b }],
+                       &[a, XrgbFrame { pixels: &bytes[..7], ..b }]] {
+            assert_eq!(c.composite_xrgb(&mut MemoryTarget::new(&mut out, 3, 1, 3), frames),
+                Err(PresentError::Invalid));
+            assert_eq!(c.damage(), damage);
+            assert_eq!(out, [0; 3]);
+        }
+        let render = |c: &mut Compositor, out: &mut [u32], frames: &[XrgbFrame<'_>]| {
+            c.composite_xrgb(&mut MemoryTarget::new(out, 3, 1, 3), frames)
+        };
+        assert_eq!(render(&mut c, &mut out, &[b, a]).unwrap().windows, 2);
+        assert_eq!(out, [0x010203ff, GREEN, BLUE]);
+        let mut p = FakePresenter::new();
+        p.fail = true;
+        assert!(!c.present(&mut p).ok);
+        bytes.fill(0); // 失败批次不再引用源，重试仍然是原来的目标。
+        assert!(c.raise(left));
+        let b = XrgbFrame { handle: c.handle(0).unwrap(), pixels: &bytes, changed: true };
+        assert_eq!(render(&mut c, &mut out, &[a, b]), Err(PresentError::Io));
+        assert_eq!(out, [0x010203ff, GREEN, BLUE]);
+        p.fail = false;
+        assert!(c.present(&mut p).ok);
+        render(&mut c, &mut out, &[a, b]).unwrap();
+        assert_eq!(out, [0x010203ff, 0x040506ff, BG]);
+        assert!(c.present(&mut p).ok);
+        assert!(c.close_window(c.find(a.handle).unwrap()));
+        assert_eq!(render(&mut c, &mut out, &[a, b]), Err(PresentError::Invalid));
+    }
+
+    #[test]
+    fn mixed_formats_blend_once_even_on_a_write_only_target() {
+        static TOP: [u32; 3] = [0x0078_1234, 0x80ff_0000, 0xff35_6712];
+        let mut c = Compositor::with_format(0xff00_00ff, PixelFormat::StraightArgb8888);
+        c.add_window(rect(0, 0, 3, 1));
+        assert!(c.commit_with_format(0, surf(&TOP, 3, false), PixelFormat::StraightArgb8888));
+        assert_eq!(c.preview_format(0), Ok(PixelFormat::StraightArgb8888));
+        let mut out = [0; 3];
+        c.composite(&mut MemoryTarget::new(&mut out, 3, 1, 3));
+        assert_eq!(out, [0xff00_00ff, 0xff80_007f, TOP[2]]);
+    }
+
+    #[test]
+    fn retries_freeze_the_composed_frame_and_do_not_consume_new_damage() {
+        static PX: [u32; 1] = [RED];
+        let mut c = Compositor::new(BLUE);
+        c.add_window(rect(0, 0, 1, 1));
+        assert!(c.commit(0, surf(&PX, 1, true)));
+        let mut out = [0; 2];
+        c.composite(&mut MemoryTarget::new(&mut out, 2, 1, 2));
+        assert_eq!(out, [RED, 0]);
+        let first = c.take_damage_rects();
+        assert_eq!(first.1, 2);
+        let mut p = FakePresenter::new();
+        p.fail = true;
+        assert!(c.present(&mut p).called);
+        assert!(c.move_window(0, rect(1, 0, 1, 1)));
+        struct Count(usize);
+        impl Presenter for Count {
+            fn present(&mut self, r: &[DirtyRect]) -> Result<usize, PresentError> {
+                assert_eq!(r.len(), 2);
+                Ok(self.0)
+            }
+        }
+        for n in [0, 1, 3] {
+            assert!(!c.present(&mut Count(n)).ok);
+            assert_eq!(c.take_damage_rects(), first);
+            assert_eq!(c.composite(&mut MemoryTarget::new(&mut out, 2, 1, 2)).spans, 0);
+            assert_eq!(out, [RED, 0]);
+        }
+        // 重叠的两个单像素矩形，后端实际逐个搬运，共 8 字节。
+        for bytes in [0, 2, 4, 9] {
+            assert!(!c.present(&mut BytePresenter(|_: &[DirtyRect]| Ok(bytes))).ok);
+        }
+        assert!(c.present(&mut BytePresenter(|_: &[DirtyRect]| Ok(8))).ok);
+        assert!(c.pending_present().is_empty());
+        assert_eq!(c.damage().len(), 2);
+        c.composite(&mut MemoryTarget::new(&mut out, 2, 1, 2));
+        assert_eq!(out, [BLUE, RED]);
+        assert!(c.present(&mut Count(2)).ok);
+        assert!(!c.present(&mut Count(0)).called);
+    }
+
+    #[test]
+    fn direct_short_ack_preserves_batch_and_clips_composed_damage() {
+        let mut c = Compositor::new(BLUE);
+        c.add_damage(rect(0, 0, 3, 2));
+        let mut p = BytePresenter(|_: &[DirtyRect]| Ok(0));
+        assert!(!c.present(&mut p).ok);
+        c.add_damage(rect(1, 0, 3, 2));
+        assert_eq!(c.pending_present(), &[rect(0, 0, 3, 2)]);
+        assert!(c.present(&mut BytePresenter(|_: &[DirtyRect]| Ok(24))).ok);
+        let mut out = [0; 2];
+        c.composite(&mut MemoryTarget::new(&mut out, 2, 1, 2));
+        assert_eq!(c.pending_present(), &[rect(1, 0, 1, 1)]);
+        assert_eq!(out, [0, BLUE]);
+    }
+
     fn surf(px: &'static [u32], stride: usize, opaque: bool) -> Surface<'static> {
         Surface { pixels: px, stride, opaque }
+    }
+
+    #[test]
+    fn c6_alpha_uses_low_byte_in_premultiplied_rgba() {
+        use aui_render::{blend_over, Rgba8888};
+        const fn pixel(a: u8) -> u32 {
+            Rgba8888::new(211, 139, 37, a).premultiplied_u32()
+        }
+        static TOP: [u32; 7] = [
+            pixel(0), pixel(1), pixel(127), pixel(128), pixel(254), pixel(255), 0x8000_0080,
+        ];
+        static BASE: [u32; 7] = [0x1428_4070; 7];
+        let mut c = Compositor::new(BLUE);
+        c.add_window(rect(0, 0, 6, 1));
+        c.add_window(rect(0, 0, 7, 1));
+        assert!(c.commit(0, surf(&BASE, 7, false)));
+        assert!(c.commit(1, surf(&TOP, 7, false)));
+        let mut buf = [0; 7];
+        c.composite(&mut MemoryTarget::new(&mut buf, 7, 1, 7));
+        let base = blend_over(Rgba8888::from_u32(BLUE), Rgba8888::from_u32(BASE[0]));
+        for (x, &src) in TOP[..6].iter().enumerate() {
+            assert_eq!(buf[x], blend_over(base, Rgba8888::from_u32(src)).to_u32(), "x={x}");
+        }
+        assert_eq!(buf[0], base.to_u32());
+        assert_eq!(buf[5], TOP[5]);
+        assert_eq!(buf[6], 0x8000_7fff);
+    }
+
+    #[test]
+    fn surface_validates_stride_and_keeps_padding_out_of_preview() {
+        static PADDED: [u32; 6] = [RED, BLUE, 7, GREEN, BG, 8];
+        let mut c = Compositor::new(BG);
+        c.add_window(rect(1, 1, 2, 2));
+        c.clear_damage();
+        assert!(!c.commit(0, surf(&PADDED, 1, true)));
+        assert!(!c.commit(0, surf(&PADDED, usize::MAX, true)));
+        assert!(c.damage().is_empty());
+        assert!(c.commit(0, surf(&PADDED, 3, true)));
+        assert!(!c.move_window(0, rect(1, 1, 4, 2)));
+        let mut buf = [0; 4];
+        assert_eq!(c.preview_fit(0, &mut buf, 2, 2), Ok((2, 2)));
+        assert_eq!(buf, [RED, BLUE, GREEN, BG]);
     }
 
     // ---- C1（承重）：不 commit ⇒ 合成不改变任何像素
@@ -1028,6 +1264,19 @@ mod tests {
     }
 
     #[test]
+    fn c4b_exact_u16_edge_is_valid_but_one_past_is_rejected() {
+        let mut c = Compositor::new(BG);
+        // Rect 的右/下边是右开端点。65534 + 1 = 65535 仍是可表示的
+        // 合法边界，不能被饱和加法误判成溢出。
+        c.add_damage(rect(u16::MAX - 1, u16::MAX - 1, 1, 1));
+        assert_eq!(c.damage().len(), 1, "恰好到达 u16::MAX 的矩形应被接受");
+
+        c.clear_damage();
+        c.add_damage(rect(u16::MAX - 1, 0, 2, 1));
+        assert_eq!(c.damage().len(), 0, "超过 u16::MAX 的矩形必须被拒");
+    }
+
+    #[test]
     fn c4c_normal_damage_accepted() {
         let mut c = Compositor::new(BG);
         c.add_damage(rect(10, 20, 30, 40));
@@ -1107,6 +1356,30 @@ mod tests {
             i += 1;
         }
         assert!(c.add_window(rect(0, 0, 2, 2)).is_none(), "超出上限必须返 None");
+
+        // 已创建的未提交窗口、隐藏的窗口都不能当作空槽。
+        let r = rect(0, 0, 2, 2);
+        let frame = Surface { pixels: &[1, 2, 3, 4], stride: 2, opaque: true };
+        let pending = c.handle(0).unwrap();
+        let hidden = c.handle(2).unwrap();
+        let top = c.handle(MAX_WINDOWS - 1).unwrap();
+        let old = c.handle(1).unwrap();
+        assert!(c.commit(2, frame) && c.set_visible(2, false));
+        assert!(c.commit(MAX_WINDOWS - 1, frame));
+        assert!(c.close_window(1));
+        assert!(!c.commit(1, frame) && !c.close_window(1));
+        assert!(!c.move_window(1, r) && !c.set_visible(1, true) && !c.raise(1));
+        let new = c.add_window(r).expect("关闭中间窗口应释放一个名额");
+        assert!(c.commit(new, frame));
+        assert_ne!(c.handle(new), Some(old));
+        assert_eq!(c.find(old), None);
+        assert_eq!(c.hit_test(r.origin), Some(new));
+        assert_eq!(c.handle(0), Some(pending));
+        assert!(c.commit(0, frame));
+        assert!(c.preview(c.find(hidden).unwrap()).is_ok());
+        assert!(c.set_visible(new, false));
+        assert_eq!(c.hit_test(r.origin), c.find(top));
+        assert!(c.add_window(r).is_none());
     }
 
     #[test]
@@ -1647,8 +1920,81 @@ mod tests {
     /// **句柄 0 不是任何窗口**（哨兵）。
     #[test]
     fn handle_zero_is_never_a_window() {
-        let c = Compositor::new(0xFF00_0000);
+        let mut c = Compositor::new(0xFF00_0000);
         assert_eq!(c.find(0), None);
+        c.next_handle = Some(NonZeroU64::MAX);
+        let r = rect(0, 0, 1, 1);
+        let last = c.add_window(r).unwrap();
+        assert_eq!(c.handle(last), Some(u64::MAX));
+        assert!(c.close_window(last));
+        c.clear_damage();
+        for _ in 0..3 {
+            assert!(c.add_window(r).is_none());
+        }
+        assert_eq!(c.find(0), None);
+        assert_eq!(c.find(u64::MAX), None);
+        assert!(c.is_empty());
+        assert!(c.damage().is_empty());
+    }
+
+    #[test]
+    fn full_table_does_not_consume_last_handle_or_reorder_survivors() {
+        let mut c = Compositor::new(BG);
+        let r = rect(0, 0, 1, 1);
+        for _ in 0..MAX_WINDOWS {
+            c.add_window(r).unwrap();
+        }
+        c.next_handle = Some(NonZeroU64::MAX);
+        c.clear_damage();
+        assert_eq!(c.add_window(r), None);
+        assert!(c.damage().is_empty());
+        assert!(c.close_window(0));
+        let last = c.add_window(r).unwrap();
+        assert_eq!(c.handle(last), Some(u64::MAX));
+        assert_eq!(c.find(1), None);
+        assert!(c.close_window(1));
+        c.clear_damage();
+        assert_eq!(c.add_window(r), None);
+        assert_eq!(c.find(u64::MAX), Some(last));
+        assert_eq!(c.find(2), Some(0));
+        assert_eq!(c.len(), MAX_WINDOWS - 1);
+        assert!(c.damage().is_empty());
+    }
+
+    #[test]
+    fn hidden_first_frame_is_previewable_and_closed_slot_cannot_be_revived() {
+        let mut c = Compositor::new(BG);
+        let r = rect(0, 0, 1, 1);
+        let id = c.add_window(r).unwrap();
+        let handle = c.handle(id).unwrap();
+        assert!(c.set_visible(id, false));
+        assert_eq!(c.find(handle), Some(id));
+        assert_eq!(c.len(), 1);
+        let mut live = [0; 1];
+        assert_eq!(c.live_windows(&mut live), 0);
+        let frame = surf(&[RED], 1, true);
+        assert!(c.commit(id, frame));
+        assert_eq!(c.preview(id).unwrap().pixels, &[RED]);
+        assert_eq!(c.live_windows(&mut live), 1);
+        assert_eq!(c.hit_test(r.origin), None);
+        let mut out = [RED];
+        c.composite(&mut MemoryTarget::new(&mut out, 1, 1, 1));
+        assert_eq!(out, [BG]);
+        assert!(c.set_visible(id, true));
+        c.composite(&mut MemoryTarget::new(&mut out, 1, 1, 1));
+        assert_eq!(out, [RED]);
+        assert!(c.close_window(id));
+        assert!(c.is_empty());
+        assert_eq!(c.find(handle), None);
+        assert_eq!(c.handle(id), None);
+        assert_eq!(c.hit_test(r.origin), None);
+        assert_eq!(c.damage(), &[r]);
+        assert!(!c.commit_with_format(id, frame, PixelFormat::StraightArgb8888));
+        assert!(!c.move_window(id, r) && !c.set_visible(id, true) && !c.raise(id));
+        assert!(!c.close_window(id));
+        assert_eq!(c.damage(), &[r]);
+        c.composite(&mut MemoryTarget::new(&mut out, 1, 1, 1));
+        assert_eq!(out, [BG]);
     }
 
 

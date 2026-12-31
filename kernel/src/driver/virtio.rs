@@ -1,4 +1,4 @@
-//! virtio-blk（PCI modern 传输）第一版：**只做现场取证**。
+//! VirtIO modern PCI：块设备、网卡与 GPU 共用能力解析、握手和分离式队列。
 //!
 //! 这一版的存在理由与 ADR-029 第一条一模一样：手册/规范上的偏移表必须由设备自己作证。
 //! 我脑子里那张 virtio 表已经错过别的寄存器五次，而 virtio 的布局比 AHCI 更依赖
@@ -17,30 +17,22 @@
 //! 换成 `Once<T>`，寄存器访问一律走 `DriverCtx` 的窗口。所以这里钉一条编译器闸。
 #![forbid(unsafe_code)]
 
-use crate::driver::{DmaHandle, DriverCtx, DriverError, IrqHandle, MmioHandle};
+use crate::clock::hz as tsc_hz;
+use crate::driver::{DmaHandle, DriverCtx, DriverError, IrqHandle, MmioHandle, PAGE};
 use crate::mm::ModuleId;
 use crate::once::Once;
 use crate::pci::{self, Dev};
 use crate::sync::{IrqSpinLock, RANK_NET_RX};
 use core::sync::atomic::Ordering;
 
+pub mod queue;
+pub mod transport;
+use transport::{find_cap, off_in, read_caps, Transport, Windows};
+
 pub const MOD_VIRTIO: ModuleId = ModuleId(19);
 
 /// virtio 的厂商号（PCI SIG 分配给 Red Hat / OASIS virtio）
 pub const VENDOR: u16 = 0x1AF4;
-
-// PCI 配置空间里的能力链
-const PCI_CAP_LIST_PTR: u32 = 0x34;
-const PCI_CAP_ID_VNDR: u8 = 0x09;
-const CAP_VNDR: usize = 0; // 能力头：厂商定义
-const CAP_NEXT: usize = 1;
-const CAP_LEN: usize = 2;
-const CAP_CFG_TYPE: usize = 3;
-const CAP_BAR: usize = 4;
-const CAP_ID: usize = 5;
-const CAP_OFFSET: usize = 8; // dword
-const CAP_LENGTH: usize = 12; // dword
-const CAP_NOTIFY_MULT: usize = 16; // notify 能力独有的 dword
 
 // virtio vendor capability 的 cfg_type
 pub const CAP_COMMON_CFG: u8 = 1;
@@ -73,7 +65,7 @@ pub const ACKNOWLEDGE: u8 = 1;
 pub const DRIVER: u8 = 2;
 pub const DRIVER_OK: u8 = 4;
 pub const FEATURES_OK: u8 = 8;
-pub const NEEDS_CONFIG: u8 = 32;
+pub const DEVICE_NEEDS_RESET: u8 = 64;
 pub const FAILED: u8 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +82,8 @@ pub enum VirtioError {
     Ctx(DriverError),
     /// 能力链走了一圈没走完（自引用或超长的环）
     CapLoop,
+    /// 能力指针越界、未对齐，或指定的结构在配置空间内不完整。
+    BadCapability(u8),
     /// 这台 virtio 设备的能力链里没有 MSI-X（那 MSI-X 那一格就没东西可判）
     NoMsixCap,
     /// 表太小，装不下"0 给配置、1 给队列"这个惯例
@@ -99,17 +93,27 @@ pub enum VirtioError {
     /// 握手某一步被设备拒绝：`driver_feature` 读回不是我们写进去的，
     /// 或置了 `FEATURES_OK` 之后读回来没有它 / `FAILED` 起来了
     DeviceRefused(u32),
+    /// 设备缺少现代 VirtIO transport 的必需特性。
+    MissingFeatures(u64),
     /// 敲过门之后 `used.idx` 在有界等待之内没前进：设备没接这条请求
     UsedTimeout,
     /// 调用方给的缓冲不是整扇区（半扇区的读要设备配合做读-改-写，那是块层的事）
     BadLen(usize),
     /// `queue_size` 是 0 或大到放不下我预留的环
     BadQueue(u16),
+    /// 单链同步队列收到跳号、错误链头或超过响应窗口的回执。
+    BadCompletion { used: u16, head: u32, len: u32 },
     /// 异步请求还在队列里时，旧同步入口拒绝穿插，避免抢 used 环。
     AsyncBusy,
     /// 收到/要解的那一包不是 IPv4/UDP/BOOTP。`guard` 点名是哪一格拒的（1 长度或以太类型号、
     /// 2 IPv4 头长或协议号、3 UDP 目的端口），否则红了只能说不知道是哪一格
     NotV4 { at: usize, guard: u8 },
+}
+
+impl From<DriverError> for VirtioError {
+    fn from(error: DriverError) -> Self {
+        Self::Ctx(error)
+    }
 }
 
 /// 一条 virtio vendor capability 的读数
@@ -167,105 +171,48 @@ pub struct Reading {
     pub capacity: u64,
 }
 
-/// 配置空间里读一个字节（ECAM 只能整 dword 读，能力指针不保证 4 字节对齐）
-fn cfg_byte(dev: &Dev, at: u32) -> u8 {
-    let d = dev.cfg32(at & !3);
-    ((d >> (8 * (at & 3))) & 0xFF) as u8
-}
-
-fn cfg_dword(dev: &Dev, at: u32) -> u32 {
-    dev.cfg32(at & !3) >> (8 * (at & 3))
-}
-
-/// 走能力链，收齐 virtio 的 vendor capability。
-/// `cap_next` 必须在 0x3C 之内（配置空间头部之后）且不与已访问过的地址重复，
-/// 否则判 `CapLoop`——链表坏掉时安静地少收几条是最糟的结果。
-pub(crate) fn read_caps(dev: &Dev) -> Result<(u8, [Cap; 8]), VirtioError> {
-    let mut caps = [Cap { cfg_type: 0, bar: 0, offset: 0, length: 0, notify_mult: 0 }; 8];
-    let mut n = 0usize;
-    let mut ptr = cfg_byte(dev, PCI_CAP_LIST_PTR);
-    let mut visited = 0u64;
-    let mut guard = 0u8;
-    while ptr != 0 {
-        guard += 1;
-        if guard > 48 {
-            return Err(VirtioError::CapLoop);
-        }
-        if ptr < 0x40 || ptr > 0xFC {
-            break;
-        }
-        let bit = 1u64 << (ptr >> 2);
-        if visited & bit != 0 {
-            return Err(VirtioError::CapLoop);
-        }
-        visited |= bit;
-        let id = cfg_byte(dev, u32::from(ptr) + CAP_VNDR as u32);
-        let next = cfg_byte(dev, u32::from(ptr) + CAP_NEXT as u32);
-        if id == PCI_CAP_ID_VNDR {
-            let cfg_type = cfg_byte(dev, u32::from(ptr) + CAP_CFG_TYPE as u32);
-            let bar = cfg_byte(dev, u32::from(ptr) + CAP_BAR as u32);
-            let offset = cfg_dword(dev, u32::from(ptr) + CAP_OFFSET as u32);
-            let length = cfg_dword(dev, u32::from(ptr) + CAP_LENGTH as u32);
-            let notify_mult = if cfg_type == CAP_NOTIFY_CFG {
-                cfg_dword(dev, u32::from(ptr) + CAP_NOTIFY_MULT as u32)
-            } else {
-                0
-            };
-            if n < caps.len() {
-                caps[n] = Cap { cfg_type, bar, offset, length, notify_mult };
-                n += 1;
-            }
-        }
-        ptr = next;
+/// 只解析 PCI 能力链，不映射窗口或修改设备状态（显示探测共用）。
+pub(crate) fn common_bar(dev: &Dev) -> Result<u8, VirtioError> {
+    if dev.vendor != VENDOR {
+        return Err(VirtioError::NoDevice);
     }
-    Ok((n as u8, caps))
-}
-
-pub(crate) fn find_cap(caps: &[Cap; 8], n: u8, cfg_type: u8) -> Option<Cap> {
-    caps[..usize::from(n)].iter().copied().find(|c| c.cfg_type == cfg_type)
+    let (n, caps) = read_caps(dev)?;
+    let common = find_cap(&caps, n, CAP_COMMON_CFG).ok_or(VirtioError::NoCommonCap)?;
+    Ok(common.bar)
 }
 
 /// 认领设备并做完全部取证。**不建环、不发 I/O**——那些在 M5-f②。
 pub fn probe() -> Result<Reading, VirtioError> {
-    let info = pci::info().ok_or(VirtioError::NoDevice)?;
-    let Some(dev) = (0..info.n).filter_map(pci::dev).find(|d| d.vendor == VENDOR) else {
-        return Err(VirtioError::NoDevice);
-    };
+    // 此探针会复位设备并读取块容量，不能选中先枚举到的网卡或显示设备。
+    let dev = find(VENDOR, PCI_CLASS_STORAGE)?;
     let (n, caps) = read_caps(&dev)?;
     let common = find_cap(&caps, n, CAP_COMMON_CFG).ok_or(VirtioError::NoCommonCap)?;
     let ctx = DriverCtx::for_device(MOD_VIRTIO, dev);
-    let bs = dev.size_mem_bar(u32::from(common.bar));
-    if !bs.restored || bs.size == 0 {
-        return Err(VirtioError::BadBar(common.bar));
-    }
-    // 能力声明的区间必须落在量出来的 BAR 里：这条不是审美，是"我读到的 offset/length
-    // 是不是真属于这块窗口"的位置证据
-    for c in caps[..usize::from(n)].iter() {
-        let end = u64::from(c.offset) + u64::from(c.length);
-        if c.length != 0 && end > bs.size {
-            return Err(VirtioError::StructBeyondBar {
-                cap: c.cfg_type,
-                off: c.offset,
-                len: c.length,
-                size: bs.size,
-            });
-        }
-    }
-    let h: MmioHandle = ctx.map_mmio(common.bar).map_err(VirtioError::Ctx)?;
-    let off = |c: &Cap, inner: usize| -> usize { c.offset as usize + inner };
-    let cc = |inner: usize| -> usize { off(&common, inner) };
+    let windows = Windows::map(&ctx, &caps[..usize::from(n)])?;
+    let result = probe_registers(&ctx, &windows, common, n, caps);
+    windows.release(&ctx)?;
+    result
+}
+
+fn probe_registers(
+    ctx: &DriverCtx, windows: &Windows, common: Cap, n: u8, caps: [Cap; 8],
+) -> Result<Reading, VirtioError> {
+    let dev = ctx.device();
+    let h = windows.handle(common)?;
+    let bar_size = ctx.mmio_len(h)? as u64;
+    let cc = |inner, width| off_in(&common, inner, width);
 
     // 证人 1：`device_feature_select`(0x00) / `device_feature`(0x04) 是一对
-    ctx.write32(h, cc(CC_DFSELECT), 0).map_err(VirtioError::Ctx)?;
-    let df0 = ctx.read32(h, cc(CC_DF)).map_err(VirtioError::Ctx)?;
-    let df0_again = ctx.read32(h, cc(CC_DF)).map_err(VirtioError::Ctx)?;
-    ctx.write32(h, cc(CC_DFSELECT), 1).map_err(VirtioError::Ctx)?;
-    let df1 = ctx.read32(h, cc(CC_DF)).map_err(VirtioError::Ctx)?;
+    ctx.write32(h, cc(CC_DFSELECT, 4)?, 0).map_err(VirtioError::Ctx)?;
+    let df0 = ctx.read32(h, cc(CC_DF, 4)?).map_err(VirtioError::Ctx)?;
+    let df0_again = ctx.read32(h, cc(CC_DF, 4)?).map_err(VirtioError::Ctx)?;
+    ctx.write32(h, cc(CC_DFSELECT, 4)?, 1).map_err(VirtioError::Ctx)?;
+    let df1 = ctx.read32(h, cc(CC_DF, 4)?).map_err(VirtioError::Ctx)?;
     // 越界的选页必须读回 0（Linux 的 `vp_modern_get_features` 依赖这一点；读回非 0
     // 说明 0x04 这一格不是"跟着选页走的只读位图"）
-    ctx.write32(h, cc(CC_DFSELECT), 0xFFFF_FFFF).map_err(VirtioError::Ctx)?;
-    let df_bad_select = ctx.read32(h, cc(CC_DF)).map_err(VirtioError::Ctx)?;
-    ctx.write32(h, cc(CC_DFSELECT), 0).map_err(VirtioError::Ctx)?;
+    ctx.write32(h, cc(CC_DFSELECT, 4)?, 0xFFFF_FFFF).map_err(VirtioError::Ctx)?;
+    let df_bad_select = ctx.read32(h, cc(CC_DF, 4)?).map_err(VirtioError::Ctx)?;
+    ctx.write32(h, cc(CC_DFSELECT, 4)?, 0).map_err(VirtioError::Ctx)?;
 
     // 证人 2：这一段的字段各有各的宽度，**读宽了不报错，只是把隔壁那半读成 0**。
     // 实测（本机 QEMU 11.1.0）：`read32(0x10)` 拿回 `0x0000_FFFF` —— 低半是 `msix_config`，
@@ -273,52 +220,57 @@ pub fn probe() -> Result<Reading, VirtioError> {
     // 机制在设备侧看得见：它按 `addr` 分支返回值，不看访问宽度。
     // 所以 `msix/num_queues/status/config_generation/queue_select` 全部按自身宽度访问，
     // 而"超宽读丢隔壁"这件事本身写成一条判据（换成合规宽度它就红）。
-    let dword_10_before = ctx.read32(h, cc(CC_MSIX_CFG)).map_err(VirtioError::Ctx)?;
-    let msix_config = ctx.read16(h, cc(CC_MSIX_CFG)).map_err(VirtioError::Ctx)?;
-    let num_queues = ctx.read16(h, cc(CC_NUM_QUEUES)).map_err(VirtioError::Ctx)?;
-    let cfg_gen_before = ctx.read8(h, cc(CC_CFG_GEN)).map_err(VirtioError::Ctx)?;
+    let dword_10_before = ctx.read32(h, cc(CC_MSIX_CFG, 4)?).map_err(VirtioError::Ctx)?;
+    let msix_config = ctx.read16(h, cc(CC_MSIX_CFG, 2)?).map_err(VirtioError::Ctx)?;
+    let num_queues = ctx.read16(h, cc(CC_NUM_QUEUES, 2)?).map_err(VirtioError::Ctx)?;
+    let cfg_gen_before = ctx.read8(h, cc(CC_CFG_GEN, 1)?).map_err(VirtioError::Ctx)?;
     // 复位一次再开始：状态机从"全 0"起才有确定的含义
-    ctx.write8(h, cc(CC_STATUS), 0).map_err(VirtioError::Ctx)?;
-    let status_after_reset = ctx.read8(h, cc(CC_STATUS)).map_err(VirtioError::Ctx)?;
-    ctx.write8(h, cc(CC_STATUS), ACKNOWLEDGE | DRIVER).map_err(VirtioError::Ctx)?;
-    let status_after_set = ctx.read8(h, cc(CC_STATUS)).map_err(VirtioError::Ctx)?;
+    ctx.write8(h, cc(CC_STATUS, 1)?, 0).map_err(VirtioError::Ctx)?;
+    let status_after_reset = ctx.read8(h, cc(CC_STATUS, 1)?).map_err(VirtioError::Ctx)?;
+    ctx.write8(h, cc(CC_STATUS, 1)?, ACKNOWLEDGE | DRIVER).map_err(VirtioError::Ctx)?;
+    let status_after_set = ctx.read8(h, cc(CC_STATUS, 1)?).map_err(VirtioError::Ctx)?;
     // 字节的写不许动到隔壁：0x10 那个 dword 与 0x15 那一字节都要保持原样
-    let dword_10_after = ctx.read32(h, cc(CC_MSIX_CFG)).map_err(VirtioError::Ctx)?;
-    let cfg_gen_after = ctx.read8(h, cc(CC_CFG_GEN)).map_err(VirtioError::Ctx)?;
-    let isr_after_reset = find_cap(&caps, n, CAP_ISR_CFG)
-        .and_then(|isr| ctx.read8(h, off(&isr, 0)).ok())
-        .unwrap_or(0xFF);
+    let dword_10_after = ctx.read32(h, cc(CC_MSIX_CFG, 4)?).map_err(VirtioError::Ctx)?;
+    let cfg_gen_after = ctx.read8(h, cc(CC_CFG_GEN, 1)?).map_err(VirtioError::Ctx)?;
+    let isr_after_reset = match find_cap(&caps, n, CAP_ISR_CFG) {
+        Some(isr) => ctx.read8(windows.handle(isr)?, off_in(&isr, 0, 1)?)?,
+        None => 0xFF,
+    };
 
     // 证人 3：`queue_select`(0x16) 真的是选择器，而且它的写有边界
     // - 写 0/1 读回来就是 0/1
     // - 写 `0xFFFF` 之后读回来**必须还是 1**：设备只接受合法索引，越界的写被忽略
     //   （把它当"接受了 0xFFFF"判会假绿，因为下一条 `queue_size` 读的还是队列 1 的数）
     // - 换一个选择器，只读的 `queue_notify_off`(0x1e) 要跟着走 ⇒ 偏移与"谁跟着谁"同时钉住
-    ctx.write16(h, cc(CC_QUEUE_SELECT), 0).map_err(VirtioError::Ctx)?;
-    let sel0_back = ctx.read16(h, cc(CC_QUEUE_SELECT)).map_err(VirtioError::Ctx)?;
-    let q0_size = ctx.read16(h, cc(CC_QUEUE_SIZE)).map_err(VirtioError::Ctx)?;
-    let noff_q0 = ctx.read16(h, cc(CC_QUEUE_NOTIFY_OFF)).map_err(VirtioError::Ctx)?;
-    ctx.write16(h, cc(CC_QUEUE_SELECT), 1).map_err(VirtioError::Ctx)?;
-    let sel1_back = ctx.read16(h, cc(CC_QUEUE_SELECT)).map_err(VirtioError::Ctx)?;
-    let q1_size = ctx.read16(h, cc(CC_QUEUE_SIZE)).map_err(VirtioError::Ctx)?;
-    let noff_q1 = ctx.read16(h, cc(CC_QUEUE_NOTIFY_OFF)).map_err(VirtioError::Ctx)?;
-    ctx.write16(h, cc(CC_QUEUE_SELECT), 0xFFFF).map_err(VirtioError::Ctx)?;
-    let sel_ffff_back = ctx.read16(h, cc(CC_QUEUE_SELECT)).map_err(VirtioError::Ctx)?;
+    ctx.write16(h, cc(CC_QUEUE_SELECT, 2)?, 0).map_err(VirtioError::Ctx)?;
+    let sel0_back = ctx.read16(h, cc(CC_QUEUE_SELECT, 2)?).map_err(VirtioError::Ctx)?;
+    let q0_size = ctx.read16(h, cc(CC_QUEUE_SIZE, 2)?).map_err(VirtioError::Ctx)?;
+    let noff_q0 = ctx.read16(h, cc(CC_QUEUE_NOTIFY_OFF, 2)?).map_err(VirtioError::Ctx)?;
+    ctx.write16(h, cc(CC_QUEUE_SELECT, 2)?, 1).map_err(VirtioError::Ctx)?;
+    let sel1_back = ctx.read16(h, cc(CC_QUEUE_SELECT, 2)?).map_err(VirtioError::Ctx)?;
+    let q1_size = ctx.read16(h, cc(CC_QUEUE_SIZE, 2)?).map_err(VirtioError::Ctx)?;
+    let noff_q1 = ctx.read16(h, cc(CC_QUEUE_NOTIFY_OFF, 2)?).map_err(VirtioError::Ctx)?;
+    ctx.write16(h, cc(CC_QUEUE_SELECT, 2)?, 0xFFFF).map_err(VirtioError::Ctx)?;
+    let sel_ffff_back = ctx.read16(h, cc(CC_QUEUE_SELECT, 2)?).map_err(VirtioError::Ctx)?;
     // 合法但没配出来的索引：尺寸必须读回 0（这才是"选择器+尺寸"这一对的负对照）
-    ctx.write16(h, cc(CC_QUEUE_SELECT), num_queues).map_err(VirtioError::Ctx)?;
-    let sel_beyond_back = ctx.read16(h, cc(CC_QUEUE_SELECT)).map_err(VirtioError::Ctx)?;
-    let q_beyond_size = ctx.read16(h, cc(CC_QUEUE_SIZE)).map_err(VirtioError::Ctx)?;
-    ctx.write16(h, cc(CC_QUEUE_SELECT), 0).map_err(VirtioError::Ctx)?;
+    ctx.write16(h, cc(CC_QUEUE_SELECT, 2)?, num_queues).map_err(VirtioError::Ctx)?;
+    let sel_beyond_back = ctx.read16(h, cc(CC_QUEUE_SELECT, 2)?).map_err(VirtioError::Ctx)?;
+    let q_beyond_size = ctx.read16(h, cc(CC_QUEUE_SIZE, 2)?).map_err(VirtioError::Ctx)?;
+    ctx.write16(h, cc(CC_QUEUE_SELECT, 2)?, 0).map_err(VirtioError::Ctx)?;
     // 状态回到 0：取证不许把设备留在"半个握手"里给后面的用例
-    ctx.write8(h, cc(CC_STATUS), 0).map_err(VirtioError::Ctx)?;
+    ctx.write8(h, cc(CC_STATUS, 1)?, 0).map_err(VirtioError::Ctx)?;
 
     let notify_mult = find_cap(&caps, n, CAP_NOTIFY_CFG).map(|c| c.notify_mult).unwrap_or(0);
     // 设备自己的配置结构：`virtio_blk_config` 的头 8 字节就是容量（512 字节扇区数）。
     // 这一格的价值不在"读到了个数"，而在它能与宿主机那块 qcow2 的大小对上 ⇒ 两台仪器
     let capacity = match find_cap(&caps, n, CAP_DEVICE_CFG) {
         Some(dc) => {
-            let lo = ctx.read32(h, off_in(&dc, 0)).map_err(VirtioError::Ctx)? as u64;
-            let hi = ctx.read32(h, off_in(&dc, 4)).map_err(VirtioError::Ctx)? as u64;
+            if dc.length < 8 {
+                return Err(VirtioError::BadLen(dc.length as usize));
+            }
+            let config = windows.handle(dc)?;
+            let lo = ctx.read32(config, off_in(&dc, 0, 4)?)? as u64;
+            let hi = ctx.read32(config, off_in(&dc, 4, 4)?)? as u64;
             lo | (hi << 32)
         }
         None => 0,
@@ -333,7 +285,7 @@ pub fn probe() -> Result<Reading, VirtioError> {
         rev: dev.revision(),
         n_caps: n,
         caps,
-        bar_size: bs.size,
+        bar_size,
         df0,
         df0_again,
         df1,
@@ -365,7 +317,7 @@ pub fn probe() -> Result<Reading, VirtioError> {
 pub const VIRTIO_ID_BLOCK: u16 = 2;
 pub const VIRTIO_ID_NET: u16 = 1;
 
-/// PCI 基类：0x01 块设备、0x02 网络设备。`claim` 用它挑设备，所以两台 virtio 同时挂上时
+/// PCI 基类：0x01 块设备、0x02 网络设备。`find` 用它挑设备，所以两台 virtio 同时挂上时
 /// "谁是哪一台"由配置空间自己说，不由命令行顺序说。
 pub const PCI_CLASS_STORAGE: u8 = 0x01;
 pub const PCI_CLASS_NETWORK: u8 = 0x02;
@@ -388,12 +340,6 @@ pub fn dev_type(device: u16) -> u16 {
 
 pub fn is_modern_id(device: u16) -> bool {
     (0x1040..=0x107F).contains(&device)
-}
-
-/// 能力结构内部偏移 → BAR 内偏移（所有寄存器访问都从这两步算出来，
-/// 不留"我以为它从 BAR 开头开始"这种假设）
-pub fn off_in(c: &Cap, inner: usize) -> usize {
-    c.offset as usize + inner
 }
 
 // ==================================================== M5-f②：split queue 与第一条 I/O
@@ -533,13 +479,12 @@ pub fn rebind_for_test(i: usize) -> Result<(), VirtioError> {
     }
     b_at(i, |d| {
         let mut io = d.io_lock.lock_checked().ok_or(VirtioError::AsyncBusy)?;
-        handshake(&d.ctx, d.mmio, d.cc)?;
-        let (qsize, _, enable, _) = setup_vq(&d.ctx, d.mmio, d.cc, d.dma, d.bus, 0, O_DESC, O_AVAIL, O_USED)?;
-        if qsize != d.qsize || enable != 1 {
-            return Err(VirtioError::DeviceRefused(u32::from(qsize) | (u32::from(enable) << 16)));
+        transport::handshake(&d.ctx, d.mmio, d.cc)?;
+        let ring = queue::setup_vq(&d.ctx, d.mmio, d.cc, d.dma, 0, d.notify_cap, 3)?;
+        if ring.size != d.qsize || ring.notify != d.notify || ring.bus != d.bus {
+            return Err(VirtioError::BadQueue(ring.size));
         }
-        d.ctx.write8(d.mmio, d.cc + CC_STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK)
-            .map_err(VirtioError::Ctx)?;
+        transport::set_status(&d.ctx, d.mmio, d.cc, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK)?;
         *io.get() = AsyncIoState::new();
         Ok(())
     })
@@ -576,9 +521,10 @@ pub struct Xfer {
 pub struct Bound {
     ctx: DriverCtx,
     mmio: MmioHandle,
+    doorbell: MmioHandle,
     dma: DmaHandle,
     notify: usize,
-    notify_mult: u32,
+    notify_cap: Cap,
     qsize: u16,
     capacity: u64,
     bus: u64,
@@ -630,91 +576,6 @@ pub fn dev_capacity(i: usize) -> Option<u64> {
     b_at(i, |d| Ok(d.capacity)).ok()
 }
 
-/// 复位 → `ACKNOWLEDGE|DRIVER` → 不接受任何特性 → `FEATURES_OK`，每一步都拿"写下去读回来的值"
-/// 当 witness。块设备与网卡共用这一段：分开写就是把同一张寄存器表抄两遍，而抄第二遍的人是我。
-fn handshake(ctx: &DriverCtx, mmio: MmioHandle, cc: usize) -> Result<(), VirtioError> {
-    ctx.write8(mmio, cc + CC_STATUS, 0).map_err(VirtioError::Ctx)?;
-    let after_reset = ctx.read8(mmio, cc + CC_STATUS).map_err(VirtioError::Ctx)?;
-    if after_reset != 0 {
-        return Err(VirtioError::StatusStuck(after_reset));
-    }
-    ctx.write8(mmio, cc + CC_STATUS, ACKNOWLEDGE | DRIVER).map_err(VirtioError::Ctx)?;
-    // 不接受任何 feature：`driver_feature` 写 0 也要**读回来确认是 0**，
-    // 否则"我以为我没接受"和"设备把它改回去了"这两种情况在日志里长得一样
-    ctx.write32(mmio, cc + CC_GFSELECT, 0).map_err(VirtioError::Ctx)?;
-    ctx.write32(mmio, cc + CC_GF, 0).map_err(VirtioError::Ctx)?;
-    let gf_back = ctx.read32(mmio, cc + CC_GF).map_err(VirtioError::Ctx)?;
-    if gf_back != 0 {
-        return Err(VirtioError::DeviceRefused(gf_back));
-    }
-    ctx.write8(mmio, cc + CC_STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK).map_err(VirtioError::Ctx)?;
-    let now = ctx.read8(mmio, cc + CC_STATUS).map_err(VirtioError::Ctx)?;
-    if now & FEATURES_OK == 0 || now & FAILED != 0 {
-        return Err(VirtioError::DeviceRefused(u32::from(now)));
-    }
-    Ok(())
-}
-
-/// 选中第 `index` 个队列，读尺寸与门位，把三段环的地址交给设备，再使能。
-/// 返回 `(qsize, queue_notify_off, queue_enable 读回, 地址回读)`；地址回读为 `None` 时
-/// 只能改用行为证据，**不许把"没测到"写成"测到了"**。
-#[allow(clippy::too_many_arguments)]
-fn setup_vq(
-    ctx: &DriverCtx,
-    mmio: MmioHandle,
-    cc: usize,
-    dma: DmaHandle,
-    bus: u64,
-    index: u16,
-    o_desc: usize,
-    o_avail: usize,
-    o_used: usize,
-) -> Result<(u16, u16, u16, Option<bool>), VirtioError> {
-    ctx.write16(mmio, cc + CC_QUEUE_SELECT, index).map_err(VirtioError::Ctx)?;
-    let qsize = ctx.read16(mmio, cc + CC_QUEUE_SIZE).map_err(VirtioError::Ctx)?;
-    if qsize == 0 || usize::from(qsize) > 256 {
-        return Err(VirtioError::BadQueue(qsize));
-    }
-    let noff = ctx.read16(mmio, cc + CC_QUEUE_NOTIFY_OFF).map_err(VirtioError::Ctx)?;
-
-    let put_addr = |lo_at: usize, hi_at: usize, at: u64| -> Result<(), VirtioError> {
-        ctx.write32(mmio, cc + lo_at, at as u32).map_err(VirtioError::Ctx)?;
-        ctx.write32(mmio, cc + hi_at, (at >> 32) as u32).map_err(VirtioError::Ctx)
-    };
-    put_addr(CC_QUEUE_DESC_LO, CC_QUEUE_DESC_HI, bus + o_desc as u64)?;
-    put_addr(CC_QUEUE_DRIVER_LO, CC_QUEUE_DRIVER_HI, bus + o_avail as u64)?;
-    put_addr(CC_QUEUE_DEVICE_LO, CC_QUEUE_DEVICE_HI, bus + o_used as u64)?;
-    let want = [
-        (bus + o_desc as u64) as u32,
-        (bus + o_avail as u64) as u32,
-        (bus + o_used as u64) as u32,
-    ];
-    let back = [
-        ctx.read32(mmio, cc + CC_QUEUE_DESC_LO).map_err(VirtioError::Ctx)?,
-        ctx.read32(mmio, cc + CC_QUEUE_DRIVER_LO).map_err(VirtioError::Ctx)?,
-        ctx.read32(mmio, cc + CC_QUEUE_DEVICE_LO).map_err(VirtioError::Ctx)?,
-    ];
-    let addr_readback = Some(back == want);
-
-    // 环的三个头都清零：`avail.idx`/`used.idx` 从 0 起，判据才有绝对参照
-    ctx.dma_write16(dma, o_avail, 0).map_err(VirtioError::Ctx)?;
-    ctx.dma_write16(dma, o_avail + 2, 0).map_err(VirtioError::Ctx)?;
-    ctx.dma_write16(dma, o_used, 0).map_err(VirtioError::Ctx)?;
-    ctx.dma_write16(dma, o_used + 2, 0).map_err(VirtioError::Ctx)?;
-
-    ctx.write16(mmio, cc + CC_QUEUE_ENABLE, 1).map_err(VirtioError::Ctx)?;
-    let enable_readback = ctx.read16(mmio, cc + CC_QUEUE_ENABLE).map_err(VirtioError::Ctx)?;
-    Ok((qsize, noff, enable_readback, addr_readback))
-}
-
-/// 按 PCI class 认领一台 virtio 设备。必须按 class 找而不是"配置空间里第一台 vendor 0x1AF4"：
-/// 命令行上多挂一张网卡之后，后者会变成随机的一件事（M8-a① 就是那"多挂的一张"）。
-/// 规范的算法：`notify 地址 = notify 区基址 + multiplier × queue_notify_off`。
-/// multiplier 读到 0 是合法的（那表示 2 字节步长），不许拿"我猜的偏移"去替它。
-fn notify_addr(noff: u16, cap_offset: u32, mult: u32) -> usize {
-    cap_offset as usize + (u64::from(mult) * u64::from(noff)) as usize
-}
-
 /// 按厂商/类找一台 PCI 功能；调用方决定要不要读 virtio 能力链。
 fn find(vendor: u16, class: u8) -> Result<Dev, VirtioError> {
     let info = pci::info().ok_or(VirtioError::NoDevice)?;
@@ -727,12 +588,6 @@ fn find(vendor: u16, class: u8) -> Result<Dev, VirtioError> {
     Ok(dev)
 }
 
-fn claim(class: u8) -> Result<(Dev, u8, [Cap; 8]), VirtioError> {
-    let dev = find(VENDOR, class)?;
-    let (n, caps) = read_caps(&dev)?;
-    Ok((dev, n, caps))
-}
-
 /// 供 e1000 后端认领 Intel 网卡：不走 virtio 能力链。
 pub(super) fn claim_intel_net() -> Result<Dev, VirtioError> {
     find(0x8086, PCI_CLASS_NETWORK)
@@ -740,46 +595,32 @@ pub(super) fn claim_intel_net() -> Result<Dev, VirtioError> {
 
 /// 认领**一台**设备、握手、建环，放进第 `slot` 槽。
 fn bind_one(dev: Dev, slot: usize) -> Result<(), VirtioError> {
-    let (n, caps) = read_caps(&dev)?;
-    let common = find_cap(&caps, n, CAP_COMMON_CFG).ok_or(VirtioError::NoCommonCap)?;
-    let notify_cap = find_cap(&caps, n, CAP_NOTIFY_CFG).ok_or(VirtioError::NoCommonCap)?;
     let ctx = DriverCtx::for_device(MOD_VIRTIO, dev);
-    let mmio = ctx.map_mmio(common.bar).map_err(VirtioError::Ctx)?;
-    let cc = common.offset as usize;
-    let dma = ctx.alloc_dma(BLK_DMA_PAGES * crate::mm::PAGE).map_err(VirtioError::Ctx)?;
-    let bus = ctx.bus_addr(dma).map_err(VirtioError::Ctx)?;
+    Transport::bind(&ctx, |transport| {
+        let ring = transport.ring(&ctx, 0, BLK_DMA_PAGES, 3)?;
+        // 容量：设备自报，宿主机用 qemu-img info 对账。
+        let lo = transport.config_read32(&ctx, 0)? as u64;
+        let hi = transport.config_read32(&ctx, 4)? as u64;
+        transport.finish_init(&ctx)?;
 
-    handshake(&ctx, mmio, cc)?;
-    let (qsize, noff, enable_readback, addr_readback) =
-        setup_vq(&ctx, mmio, cc, dma, bus, 0, O_DESC, O_AVAIL, O_USED)?;
-    let notify = notify_addr(noff, notify_cap.offset, notify_cap.notify_mult);
-
-    // 容量：设备自报，宿主机那边另有 `qemu-img info` 一台仪器
-    let dc = find_cap(&caps, n, CAP_DEVICE_CFG).ok_or(VirtioError::NoCommonCap)?;
-    let lo = ctx.read32(mmio, off_in(&dc, 0)).map_err(VirtioError::Ctx)? as u64;
-    let hi = ctx.read32(mmio, off_in(&dc, 4)).map_err(VirtioError::Ctx)? as u64;
-    ctx.write8(mmio, cc + CC_STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK)
-        .map_err(VirtioError::Ctx)?;
-
-    let bound = Bound {
-        ctx,
-        mmio,
-        dma,
-        notify,
-        notify_mult: notify_cap.notify_mult,
-        qsize,
-        capacity: lo | (hi << 32),
-        bus,
-        addr_readback,
-        enable_readback,
-        cc,
-        bdf: dev.bdf,
-        io_lock: crate::sync::OpenSpinLock::new(crate::sync::RANK_GROW, AsyncIoState::new()),
-    };
-    // `slot < MAX_VBLK` 由 `bind_all` 保证。若槽已被占（重复 bind），`init` 把 `bound`
-    // 还回来、这里 drop 掉——与原来"赋值覆盖旧值"的结果一致（旧 `Bound` 是 drop 后重建的）。
-    let _ = DEVS[slot].init(bound);
-    Ok(())
+        let bound = Bound {
+            ctx,
+            mmio: transport.mmio,
+            doorbell: transport.doorbell,
+            dma: ring.dma,
+            notify: ring.notify,
+            notify_cap: transport.notify,
+            qsize: ring.size,
+            capacity: lo | (hi << 32),
+            bus: ring.bus,
+            addr_readback: Some(ring.addr_readback),
+            enable_readback: ring.enable_readback,
+            cc: transport.cc,
+            bdf: dev.bdf,
+            io_lock: crate::sync::OpenSpinLock::new(crate::sync::RANK_GROW, AsyncIoState::new()),
+        };
+        DEVS[slot].init(bound).map_err(|_| VirtioError::AsyncBusy)
+    })
 }
 
 /// 认领**全部** virtio-blk 设备（PCI 枚举序 = BDF 升序）并各建一环。**幂等**。
@@ -823,7 +664,7 @@ pub fn status_at(i: usize) -> Option<(u16, u64, usize, u32, Option<bool>, u16)> 
             d.qsize,
             d.capacity,
             d.notify,
-            d.notify_mult,
+            d.notify_cap.notify_mult,
             d.addr_readback,
             d.enable_readback,
         ))
@@ -832,9 +673,9 @@ pub fn status_at(i: usize) -> Option<(u16, u64, usize, u32, Option<bool>, u16)> 
 }
 
 /// 有界轮询一个 u16 读数直到它满足条件。TSC 计时，不依赖中断（这条路径可能在 IF=0 下跑）。
-pub(crate) fn wait_u16<F: Fn(u16) -> bool>(read: impl Fn() -> Result<u16, DriverError>, want: F, ms: u64) -> Option<u16> {
+pub(super) fn wait_u16<F: Fn(u16) -> bool>(read: impl Fn() -> Result<u16, DriverError>, want: F, ms: u64) -> Option<u16> {
     let t0 = crate::tsc::now();
-    let budget = crate::clock::hz().map_or(ms * 4_000_000, |hz| hz * ms / 1000);
+    let budget = tsc_hz().map_or(ms * 4_000_000, |hz| hz * ms / 1000);
     loop {
         if let Ok(v) = read() {
             if want(v) {
@@ -860,7 +701,10 @@ fn put_desc(
     flags: u16,
     next: u16,
 ) -> Result<(), VirtioError> {
-    let base = desc_base + i * 16;
+    if i >= usize::from(queue::MAX_QUEUE_SIZE) {
+        return Err(VirtioError::BadLen(i));
+    }
+    let base = queue::descriptor_offset(desc_base, i).ok_or(VirtioError::BadLen(i))?;
     c.dma_write32(dma, base, addr as u32).map_err(VirtioError::Ctx)?;
     c.dma_write32(dma, base + 4, (addr >> 32) as u32).map_err(VirtioError::Ctx)?;
     c.dma_write32(dma, base + 8, len).map_err(VirtioError::Ctx)?;
@@ -886,7 +730,7 @@ fn do_io_locked(
         return Err(VirtioError::AsyncBusy);
     }
     let c = &d.ctx;
-    let (mmio, dma, qsize) = (d.mmio, d.dma, d.qsize as usize);
+    let (mmio, dma, qsize) = (d.doorbell, d.dma, d.qsize as usize);
     c.dma_write32(dma, O_REQ, if write { T_OUT } else { T_IN }).map_err(VirtioError::Ctx)?;
     c.dma_write32(dma, O_REQ + 4, 0).map_err(VirtioError::Ctx)?;
     c.dma_write32(dma, O_REQ + 8, sector as u32).map_err(VirtioError::Ctx)?;
@@ -992,7 +836,7 @@ pub fn flush_block_at(i: usize) -> Result<(), VirtioError> {
             return Err(VirtioError::AsyncBusy);
         }
         let c = &d.ctx;
-        let (mmio, dma, qsize) = (d.mmio, d.dma, d.qsize as usize);
+        let (mmio, dma, qsize) = (d.doorbell, d.dma, d.qsize as usize);
         c.dma_write32(dma, O_REQ, T_FLUSH).map_err(VirtioError::Ctx)?;
         c.dma_write32(dma, O_REQ + 4, 0).map_err(VirtioError::Ctx)?;
         c.dma_write32(dma, O_REQ + 8, 0).map_err(VirtioError::Ctx)?;
@@ -1196,8 +1040,10 @@ pub fn async_submit(i: usize, slot: u32, sector: u64, sectors: u32, write: bool)
         let mut pending_error = c.dma_write16(d.dma, O_AVAIL + 2, avail.wrapping_add(1))
             .map_err(VirtioError::Ctx).err();
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let _ = c.read16(d.mmio, 0);
-        if let Err(error) = c.write16(d.mmio, d.notify, 0) {
+        if let Err(error) = c.read16(d.mmio, d.cc + CC_NUM_QUEUES) {
+            pending_error.get_or_insert(VirtioError::Ctx(error));
+        }
+        if let Err(error) = c.write16(d.doorbell, d.notify, 0) {
             if pending_error.is_none() {
                 pending_error = Some(VirtioError::Ctx(error));
             }
@@ -1348,10 +1194,9 @@ pub const F_NET_MAC: u32 = 5;
 /// TX 是队列 1（RX=0）。这是 virtio-net 的固定分工，写反了就是"把帧交给自己的接收环"
 pub const NET_QUEUE_TX: u16 = 1;
 
-/// 帧之前那个头。本机一个特性都没接受，所以按"没有 `num_buffers`"的 10 字节发；
-/// 描述符里写的长度就是设备读走的长度 —— 这个数错了不会报错，只会让 pcap 里那帧的
-/// 开头多出或少掉几个字节，而那恰是宿主机那台仪器看得见的事（实测结论记 BACKLOG 58）。
-pub const NET_HDR_BYTES: usize = 10;
+/// ADR-032 决策 6：协商 VERSION_1 后 TX/RX 都有 num_buffers，
+/// 即使不接受合并接收缓冲也要计入这两字节，线上以 pcap 验证。
+pub const NET_HDR_BYTES: usize = 12;
 /// 预留比头大：写零覆盖到 16 字节，设备读多少由描述符长度决定，多出来的只属于我们
 pub const NET_HDR_ROOM: usize = 16;
 
@@ -1372,7 +1217,7 @@ const O_RAVAIL: usize = 0x1000;
 const O_RUSED: usize = 0x2000;
 const O_RDATA: usize = 0x3100;
 pub const RX_MAX_BYTES: usize = 1514;
-const _: () = assert!(RX_MAX_BYTES + O_RDATA <= DMA_PAGES * crate::mm::PAGE);
+const _: () = assert!(RX_MAX_BYTES + O_RDATA <= DMA_PAGES * PAGE);
 
 /// RX 是队列 0
 pub const NET_QUEUE_RX: u16 = 0;
@@ -1430,7 +1275,7 @@ pub struct Frame {
 
 pub struct Net {
     ctx: DriverCtx,
-    mmio: MmioHandle,
+    doorbell: MmioHandle,
     dma: DmaHandle,
     bus: u64,
     rx_dma: DmaHandle,
@@ -1472,81 +1317,42 @@ fn bn<T>(f: impl FnOnce(&Net) -> Result<T, VirtioError>) -> Result<T, VirtioErro
     NET_DEV.get().map(f).ok_or(VirtioError::NoDevice)?
 }
 
-/// 认领网卡、握手、把 TX 队列建起来（RX 队列只读门位、不使能 —— 收方向是 M8-a②）。
+/// 认领网卡、握手、建立 TX/RX 队列并投递首个收包缓冲。
 /// 幂等，与 `bind()` 同理。
 pub fn bind_net() -> Result<(), VirtioError> {
     if NET_DEV.get().is_some() || crate::driver::e1000::bound() {
         return Ok(());
     }
-    let (dev, n, caps) = match claim(PCI_CLASS_NETWORK) {
+    let dev = match find(VENDOR, PCI_CLASS_NETWORK) {
         Ok(v) => v,
         Err(VirtioError::NoDevice) => return crate::driver::e1000::bind(),
         Err(e) => return Err(e),
     };
-    let common = find_cap(&caps, n, CAP_COMMON_CFG).ok_or(VirtioError::NoCommonCap)?;
-    let notify_cap = find_cap(&caps, n, CAP_NOTIFY_CFG).ok_or(VirtioError::NoCommonCap)?;
     let ctx = DriverCtx::for_device(MOD_VIRTIO, dev);
-    let mmio = ctx.map_mmio(common.bar).map_err(VirtioError::Ctx)?;
-    let cc = common.offset as usize;
-    let dma = ctx.alloc_dma(DMA_PAGES * crate::mm::PAGE).map_err(VirtioError::Ctx)?;
-    let bus = ctx.bus_addr(dma).map_err(VirtioError::Ctx)?;
+    Transport::bind(&ctx, |transport| init_net(ctx, transport))
+}
 
-    handshake(&ctx, mmio, cc)?;
+fn init_net(ctx: DriverCtx, transport: &mut Transport) -> Result<(), VirtioError> {
+    let dev = ctx.device();
+    let (mmio, cc) = (transport.mmio, transport.cc);
     let num_queues = ctx.read16(mmio, cc + CC_NUM_QUEUES).map_err(VirtioError::Ctx)?;
     // 设备侧特性页 0：只拿来看它有没有把 MAC 当成一项能力，打印不当判据
     ctx.write32(mmio, cc + CC_DFSELECT, 0).map_err(VirtioError::Ctx)?;
     let df0 = ctx.read32(mmio, cc + CC_DF).map_err(VirtioError::Ctx)?;
 
     // ---- 配置空间：MAC 与它后面那几个字段
-    let dc = find_cap(&caps, n, CAP_DEVICE_CFG).ok_or(VirtioError::NoCommonCap)?;
-    let cfg_len = dc.length;
-    // 原始 16 字节先读上来：下面每一个字段的读法都要能被这串字节重算出来。加这一格的直接
-    // 原因是 `mtu`/`max_virtqueue_pairs` 现场读回 0xFFFF 而 `status` 读回的是对的 ——
-    // "哪一格根本不存在"只有逐字节摆出来才说得清（实测记 BACKLOG 58）
-    let mut cfg_raw = [0u8; 16];
-    for (i, b) in cfg_raw.iter_mut().enumerate() {
-        *b = ctx.read8(mmio, off_in(&dc, i)).map_err(VirtioError::Ctx)?;
-    }
-    let mut mac = [0u8; 6];
-    mac.copy_from_slice(&cfg_raw[0..6]);
-    // 宽度证人：`mac[6]` 跨了 dword 边界，所以"逐字节读"与"`dword(0)` + `word(4)`"必须同数。
-    // 这一格钉的是偏移与字节序；值本身对不对由 pcap 那台仪器判
-    let mac_d0 = ctx.read32(mmio, off_in(&dc, NC_MAC)).map_err(VirtioError::Ctx)?;
-    let mac_w4 = ctx.read16(mmio, off_in(&dc, NC_MAC + 4)).map_err(VirtioError::Ctx)?;
-    let by_width = [
-        (mac_d0 & 0xFF) as u8,
-        ((mac_d0 >> 8) & 0xFF) as u8,
-        ((mac_d0 >> 16) & 0xFF) as u8,
-        ((mac_d0 >> 24) & 0xFF) as u8,
-        (mac_w4 & 0xFF) as u8,
-        ((mac_w4 >> 8) & 0xFF) as u8,
-    ];
-    let mac_width_ok = by_width == mac;
-    let max_pairs = ctx.read16(mmio, off_in(&dc, NC_MAX_PAIRS)).map_err(VirtioError::Ctx)?;
-    let mtu = ctx.read16(mmio, off_in(&dc, NC_MTU)).map_err(VirtioError::Ctx)?;
-    let pair_dword = ctx.read32(mmio, off_in(&dc, NC_MAX_PAIRS)).map_err(VirtioError::Ctx)?;
-    // 一个特性都没接受 ⇒ 设备按 virtio 0.9.5 的形状只给 8 字节配置（`mac[6] + status`），
-    // 第 8..12 字节读回来全是 0xFF。那不是"值等于 0xFFFF"，是**这一格不存在**，所以证人取
-    // `None`；写成 `Some(true)` 就是拿 `0xFF == 0xFF` 冒充证明（这一格就是这么变假的）。
-    let pairs_present = cfg_raw[8..12] != [0xFF; 4];
-    let pairs_width_ok =
-        pairs_present.then_some(pair_dword == u32::from(max_pairs) | (u32::from(mtu) << 16));
-    let link = ctx.read16(mmio, off_in(&dc, NC_STATUS)).map_err(VirtioError::Ctx)?;
+    let cfg_len = transport.dc.length;
+    let transport::NetConfig {
+        cfg_raw, mac, mac_width_ok, link, max_pairs, mtu, pairs_width_ok,
+    } = transport.read_net_config(&ctx)?;
 
     // 两个队列各建一次：TX 用第一块连续区，RX 用第二块。门位各自从设备读回来
-    let (qsize, noff_tx, enable_readback, addr_readback) =
-        setup_vq(&ctx, mmio, cc, dma, bus, NET_QUEUE_TX, O_DESC, O_AVAIL, O_USED)?;
-    let notify = notify_addr(noff_tx, notify_cap.offset, notify_cap.notify_mult);
-    let rx_dma = ctx.alloc_dma(DMA_PAGES * crate::mm::PAGE).map_err(VirtioError::Ctx)?;
-    let rx_bus = ctx.bus_addr(rx_dma).map_err(VirtioError::Ctx)?;
-    let (rx_qsize, noff_rx, rx_enable_readback, rx_addr_readback) =
-        setup_vq(&ctx, mmio, cc, rx_dma, rx_bus, NET_QUEUE_RX, O_RDESC, O_RAVAIL, O_RUSED)?;
-    let rx_notify = notify_addr(noff_rx, notify_cap.offset, notify_cap.notify_mult);
-    ctx.write8(mmio, cc + CC_STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK)
-        .map_err(VirtioError::Ctx)?;
+    let tx = transport.ring(&ctx, NET_QUEUE_TX, DMA_PAGES, 2)?;
+    let rx = transport.ring(&ctx, NET_QUEUE_RX, DMA_PAGES, 2)?;
+    transport.finish_init(&ctx)?;
     // ADR-765：先投首个 RX 缓冲，再编程 MSI-X 条目与队列向量（条目从遮到放会触发 QEMU 的
     // `msix_unmask_vector`）；若 MSI-X 不可用则停在这里，`poll_once`/`receive` 仍能轮询。
-    rx_post(&ctx, rx_dma, rx_bus, rx_qsize, mmio, rx_notify)?;
+    rx_post(&ctx, rx.dma, rx.bus, rx.size, transport.doorbell, rx.notify)?;
     let rx_irq = arm_net_rx_irq(&ctx, mmio, cc);
     if rx_irq.is_some() {
         NET_RX_IRQ_ARMED.store(true, Ordering::Release);
@@ -1554,23 +1360,23 @@ pub fn bind_net() -> Result<(), VirtioError> {
 
     let net = Net {
         ctx,
-        mmio,
-        dma,
-        bus,
-        rx_dma,
-        rx_bus,
-        rx_notify,
-        rx_qsize,
-        rx_enable_readback,
-        rx_addr_readback,
+        doorbell: transport.doorbell,
+        dma: tx.dma,
+        bus: tx.bus,
+        rx_dma: rx.dma,
+        rx_bus: rx.bus,
+        rx_notify: rx.notify,
+        rx_qsize: rx.size,
+        rx_enable_readback: rx.enable_readback,
+        rx_addr_readback: Some(rx.addr_readback),
         qindex: NET_QUEUE_TX,
-        notify,
-        notify_mult: notify_cap.notify_mult,
-        noff_rx,
-        noff_tx,
-        qsize,
-        enable_readback,
-        addr_readback,
+        notify: tx.notify,
+        notify_mult: transport.notify.notify_mult,
+        noff_rx: rx.noff,
+        noff_tx: tx.noff,
+        qsize: tx.size,
+        enable_readback: tx.enable_readback,
+        addr_readback: Some(tx.addr_readback),
         num_queues,
         mac,
         mac_width_ok,
@@ -1586,7 +1392,12 @@ pub fn bind_net() -> Result<(), VirtioError> {
         class: dev.class(),
         rx_irq,
     };
-    let _ = NET_DEV.init(net);
+    if let Err(net) = NET_DEV.init(net) {
+        if let Some(irq) = net.rx_irq {
+            ctx.release_irq(irq)?;
+        }
+        return Err(VirtioError::AsyncBusy);
+    }
     Ok(())
 }
 
@@ -1709,7 +1520,7 @@ pub fn send_raw(frame: &[u8]) -> Result<Frame, VirtioError> {
     }
     let f = bn(|d| {
         let c = &d.ctx;
-        let (mmio, dma, qsize) = (d.mmio, d.dma, d.qsize as usize);
+        let (mmio, dma, qsize) = (d.doorbell, d.dma, d.qsize as usize);
         // 头：全零。`flags/gso_type/hdr_len/gso_size/csum_start/csum_offset` 全取"没有卸载"
         c.dma_fill(dma, O_NHDR, 0, NET_HDR_ROOM).map_err(VirtioError::Ctx)?;
         c.dma_copy_in(dma, O_NFRAME, frame).map_err(VirtioError::Ctx)?;
@@ -2004,7 +1815,7 @@ fn rx_poll_with(d: &Net) -> Result<Option<NetRxFrame>, VirtioError> {
     RX_USED_SEEN.store(u32::from(seen.wrapping_add(1)), core::sync::atomic::Ordering::Release);
     // 下界：设备写的长度连头都不够；上界：不许越过我们给的缓冲。坏长度也先把缓冲重挂回去。
     if used_len <= NET_HDR_BYTES as u32 {
-        rx_post(c, d.rx_dma, d.rx_bus, d.rx_qsize, d.mmio, d.rx_notify)?;
+        rx_post(c, d.rx_dma, d.rx_bus, d.rx_qsize, d.doorbell, d.rx_notify)?;
         return Err(VirtioError::BadLen(used_len as usize));
     }
     let n = (used_len as usize - NET_HDR_BYTES).min(RX_MAX_BYTES);
@@ -2012,7 +1823,7 @@ fn rx_poll_with(d: &Net) -> Result<Option<NetRxFrame>, VirtioError> {
         data: [0u8; RX_MAX_BYTES], len: n, used_idx: got, used_len, used_id,
     };
     c.dma_copy_out(d.rx_dma, O_RDATA, &mut frame.data[..n]).map_err(VirtioError::Ctx)?;
-    rx_post(c, d.rx_dma, d.rx_bus, d.rx_qsize, d.mmio, d.rx_notify)?;
+    rx_post(c, d.rx_dma, d.rx_bus, d.rx_qsize, d.doorbell, d.rx_notify)?;
     NET_RX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // ADR-839：RX 帧只在这里计一次（e1000 路径在 e1000::poll_rx_locked 内计）。
     note_net_rx(n);

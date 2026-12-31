@@ -1,0 +1,15 @@
+shots-1  EARLY  189/189 PASS(33)  8cb09a6393d62a06e79d243a46c010bfb312e2c440dc8524760400315ad24514  19 frames + pattern/D2/D4/G8 OK
+shots-2  EXCLUDED  image=ab14b96c68ffe3f5420d704d3962f2ced2ce52882f4188d8992de26eec10fdd4  run=a13f0cd804c2b04eae13f224149c0b034a259f2984f42f5ad0fe1437bf1132b8
+shots-3  FINAL  189/189 PASS(33)  ab14b96c68ffe3f5420d704d3962f2ced2ce52882f4188d8992de26eec10fdd4  19 frames + pattern/D2/D4/G8 OK
+shots-4  FINAL  189/189 PASS(33)  ab14b96c68ffe3f5420d704d3962f2ced2ce52882f4188d8992de26eec10fdd4  19 frames + pattern/D2/D4/G8 OK
+restored  FINAL  189/189 PASS(33)  ab14b96c68ffe3f5420d704d3962f2ced2ce52882f4188d8992de26eec10fdd4  19 frames + pattern/D2/D4/G8 OK
+ticket  188/189 FAIL(35)  a0c92b9a7ab075b986c74cd298cc01a857942c9eb897b1ab5c4a8d8cdeba42a2  t_surface_map  丢失回执关窗未回到 B 基线
+stale  188/189 FAIL(35)  81b393302d77661268441c44da64feb807a67a2cc976ba7678dc823e7aebc04a  t_surface_map  丢失回执旧释放解锁新连接
+slot  188/189 FAIL(35)  22aaa623a18b49d4791d98d585af3a3523dc3b2a56e883c111e111057486bc3b  t_surface_map  服务只读像素
+snapshot  188/189 FAIL(35)  796e7b6e0ef5baddd8c463b5d3f636704428a9b9dcdb8eba958e85762d032977  t_surface_map  丢失回执快照页账
+occupied  188/189 FAIL(35)  597554a8b16cac5a118f236dd4ee79e14161179ba1d522bdd496a8e6aef543ad  t_surface_map  丢失回执期间双槽序号变化
+grab  188/189 FAIL(35)  acb167d544fd202dcb9b3e4a350f6d940f3d23dd48e8fcfe84e6eb0c3a789123  t_surface_map  丢失回执关窗后焦点或抓取残留
+confirm  188/189 FAIL(35)  284b38c222721c128a884500f25ca874d3d5ab80d8e07920dfebc9182a0624e6  t_surface_map  丢失回执旧确认推进新连接
+race  189/189 PASS(33)  boot=04c396bf6005f80c6111985e2b92647314385c0fe049cb4f052eff9a373c21ec  target_at_exit=06bcfc898046d4a0fd38d868d5aad7ec49a3cf706a12856961f48b09b1cbf901  19 frames + pattern/D2/D4/G8 OK
+serial  189/189 PASS(33)  boot=04c396bf6005f80c6111985e2b92647314385c0fe049cb4f052eff9a373c21ec  target_at_exit=04c396bf6005f80c6111985e2b92647314385c0fe049cb4f052eff9a373c21ec  19 frames + pattern/D2/D4/G8 OK
+cached  118/119 FAIL(35)  0446b75a1c7da4fa832f18778e276ead505e83a876883e1310b8794fcb960f99  t_negative_probe_must_fail  crash ELF + log OK

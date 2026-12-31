@@ -1,0 +1,12 @@
+before  189/189 PASS(33)  a6099c5fc26e01f4e88aff1350d934810bc6bf555229f0f50d22eb5bd0d1c4ee  25 frames + pattern/D2/D4/G8 OK
+pilot  189/189 PASS(33)  e054644e13fdd30c8315de4091c09445304f4f74a09481c03b3eba96c187da4b  28 frames + pattern/D2/D4/G8 OK
+shots-1  189/189 PASS(33)  0891296fec8a998ac36ce9d5bdb28f4820c257281811ab208e3a27f4ff7c8cba  28 frames + pattern/D2/D4/G8 OK
+rights  188/189 FAIL(35)  9e78b0df672e10ed9b8aa88db04fb9beeb587a931e079a5caaf15b66fb00d69f  t_surface_map  stage=0  窗口服务输出授权  resources=10/10
+snapshot  188/189 FAIL(35)  abdbc22271268b3e01b30f9161fd0c006519e0b82bebb88b6079a440410dabe8  t_surface_map  stage=1  窗口服务快照被改写  resources=10/10
+pending  188/189 FAIL(35)  3c6caf47d1cf76b5d58aa29af0606b857ec627347a4786590a79a4b624ff129b  t_surface_map  stage=2  窗口服务提交次数或字节  resources=10/10
+reap  188/189 FAIL(35)  52fdccbd9498501d7f7b99e37ee7214d00d761b4a0f6ef53edf9b404298a1296  t_surface_map  stage=3  窗口服务异常退出未归还显示权  resources=10/10  EXCLUDED extra p2 ruler failure
+stale  188/189 FAIL(35)  c8d69c5f17e4aea4ad3eadd20ffeebab37160b12d76e19c581c57851886fc815  t_surface_map  stage=4  旧任务清退误伤新服务  resources=10/10
+restored  189/189 PASS(33)  5b9acf217faff671bb72c0a6ae0c6c602a1110e29ed3b4adc933042fabd1e509  28 frames + pattern/D2/D4/G8 OK
+shots-2  189/189 PASS(33)  5b9acf217faff671bb72c0a6ae0c6c602a1110e29ed3b4adc933042fabd1e509  28 frames + pattern/D2/D4/G8 OK
+reap-repeat  188/189 FAIL(35)  52fdccbd9498501d7f7b99e37ee7214d00d761b4a0f6ef53edf9b404298a1296  t_surface_map  stage=3  窗口服务异常退出未归还显示权  resources=10/10
+framebuffer  189/189 PASS(33)  139e387fd3477b31d96f1fe128cb77b0a4302b7976d70a704f9c1f886cfe329f  separate build, no service replay

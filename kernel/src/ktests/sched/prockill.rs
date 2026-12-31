@@ -446,20 +446,24 @@ fn t_discard_asmaps() -> bool {
         Ok(v) => v,
         Err(_) => return false,
     };
-    let va = crate::mm::VirtAddr(0x2_4000_0000);
-    let mapping = match crate::vmo::vmo_map_slot(id, aslot, va, crate::mm::PageFlags::USER_RW) {
-        Ok(m) => m,
-        Err(_) => {
-            let _ = crate::vmo::vmo_unref(id);
-            return false;
-        }
-    };
+    // 经 14 号实际记账。直接 vmo_map_slot 不扣额度，饱和减会掩盖漏退。
+    let va = crate::mm::VirtAddr(crate::mm::USER_VA_BASE);
     let me = sched::current_id();
     let before = sched::owned_of(me);
-    let pushed = sched::own_current(sched::OwnedItem::AsMap(mapping)).is_ok();
+    let pushed = match handle::grant_vmo(owner, id, handle::RIGHT_MAP) {
+        Ok(h) => {
+            let mut f = frame0();
+            f.r10 = va.0;
+            let rc = crate::ktests::common::call(&mut f, user::SYS_ASPACE_MAP, h.0, 1, hp.0);
+            handle::close(h, owner).is_ok() && rc == va.0
+        }
+        Err(_) => false,
+    };
     let during = sched::owned_of(me);
+    let charged = proc::job_used_pages(job);
     let removed = sched::discard_asmaps(me, aslot);
     let after = sched::owned_of(me);
+    let remaining = proc::job_used_pages(job);
     let leaf_gone = crate::mm::aspace_leaf_slot(aslot, va).is_none();
     let _ = crate::vmo::vmo_unref(id);
     let proc_clean = proc::proc_discard(pid).is_ok();
@@ -467,7 +471,9 @@ fn t_discard_asmaps() -> bool {
     let hj_clean = handle::close(hj, owner).is_ok();
     let hp_clean = handle::close(hp, owner).is_ok();
     let ok = pushed && during == before + 1 && removed == 1 && after == before
+        && charged == Some(1) && remaining == Some(0)
         && leaf_gone && proc_clean && job_clean && hj_clean && hp_clean;
+    crate::log_info!("discard-asmaps: Job 页数 {:?}→{:?}", charged, remaining);
     crate::log_info!(
         "discard-asmaps: 判据={} 入袋={} 条数{}->{}->{} 摘={} 叶清={} 清理={}/{}/{}/{}",
         ok, pushed, before, during, after, removed, leaf_gone, proc_clean, job_clean, hj_clean, hp_clean
